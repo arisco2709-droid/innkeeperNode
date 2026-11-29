@@ -100,6 +100,7 @@ export const seedDatabase = async () => {
     postalCode: '33139',
     status: HOTEL_STATUS.ACTIVE,
     taxNumber: 'US-TAX-893201',
+    fbTaxPercent: 5,
     currency: 'USD',
     timezone: 'America/New_York',
     checkInTime: '12:00',

@@ -1,5 +1,5 @@
 import {
-  MenuCategory, MenuItem, FoodOrder, Reservation, Invoice, Room, RestaurantTable, Property,
+  MenuCategory, MenuItem, FoodOrder, Reservation, Invoice, Room, RestaurantTable, Property, Hotel,
   InventoryRecipe, ProductionBatch, InventorySettings, PreparedFoodMovement
 } from '../models/index.js';
 import { FOOD_ORDER_STATUS, RESERVATION_STATUS } from '../config/constants.js';
@@ -541,7 +541,8 @@ const appendItemsToOpenTableOrder = async ({ req, propertyId, table, orderItems,
       (sum, item) => sum + Number(item.menuDiscountAmount || 0), 0
     ) * 100) / 100;
     const discountAmount = Math.round((Number(existing.discountAmount || 0) + addedMenuDiscount) * 100) / 100;
-    const taxAmount = Math.round(subtotal * 0.05 * 100) / 100;
+    const taxPercent = await foodAndBeverageTaxPercent(req.hotelId);
+    const taxAmount = foodAndBeverageTaxAmount(subtotal, taxPercent);
     const existingMenuDiscount = Math.round(existing.items.reduce(
       (sum, item) => sum + Number(item.menuDiscountAmount || 0), 0
     ) * 100) / 100;
@@ -724,7 +725,8 @@ export const createOrder = async (req, res, next) => {
     if (totalDiscountAmount > subtotal) {
       return res.status(400).json({ success: false, message: 'Discount cannot exceed the item subtotal.' });
     }
-    const taxAmount = Math.round(subtotal * 0.05 * 100) / 100; // 5% F&B tax
+    const taxPercent = await foodAndBeverageTaxPercent(req.hotelId);
+    const taxAmount = foodAndBeverageTaxAmount(subtotal, taxPercent);
     const totalAmount = Math.round((subtotal - totalDiscountAmount + taxAmount) * 100) / 100;
 
     let roomNumber = '';
@@ -1034,7 +1036,8 @@ export const updateBillAmounts = async (req, res, next) => {
       return res.status(400).json({ success: false, message: 'No bill amount changes were provided.' });
     }
 
-    const taxAmount = Math.round(subtotal * 0.05 * 100) / 100;
+    const taxPercent = await foodAndBeverageTaxPercent(req.hotelId);
+    const taxAmount = foodAndBeverageTaxAmount(subtotal, taxPercent);
     const totalAmount = Math.round((subtotal - revisedDiscount + taxAmount) * 100) / 100;
 
     order.items = updates;

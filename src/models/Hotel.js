@@ -104,6 +104,12 @@ const hotelSchema = new mongoose.Schema({
     type: String,
     default: ''
   },
+  fbTaxPercent: {
+    type: Number,
+    min: 0,
+    max: 100,
+    default: null
+  },
   currency: {
     type: String,
     default: 'USD'

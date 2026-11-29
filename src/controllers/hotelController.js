@@ -48,6 +48,21 @@ export const updateHotelProfile = async (req, res, next) => {
         return res.status(400).json({ success: false, message: `${field} must be true or false.` });
       }
     }
+    if (req.body.fbTaxPercent !== undefined) {
+      if (req.body.fbTaxPercent === '' || req.body.fbTaxPercent === null) {
+        updates.fbTaxPercent = null;
+      } else {
+        const taxPercent = Number(req.body.fbTaxPercent);
+        if (!Number.isFinite(taxPercent) || taxPercent < 0 || taxPercent > 100) {
+          return res.status(400).json({
+            success: false,
+            message: 'Enter an F&B tax percentage from 0 to 100.'
+          });
+        }
+        updates.fbTaxPercent = taxPercent;
+      }
+    }
+
     if (updates.timezone !== undefined) {
       try {
         new Intl.DateTimeFormat('en-US', { timeZone: updates.timezone }).format(new Date());

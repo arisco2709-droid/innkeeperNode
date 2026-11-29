@@ -15,7 +15,7 @@ import {
   cancelProductionEntry, createProductionEntry, getProductionDashboard, transferProductionBatch
 } from '../controllers/productionController.js';
 import {
-  FoodOrder, InventoryBalance, InventoryBatch, InventoryItem, InventoryRecipe, InventorySettings,
+  FoodOrder, Hotel, InventoryBalance, InventoryBatch, InventoryItem, InventoryRecipe, InventorySettings,
   MenuCategory, MenuItem, PreparedFoodMovement, ProductionBatch, Property, RecipeConsumption, StockMovement, Unit
 } from '../models/index.js';
 import {
@@ -63,6 +63,18 @@ const invoke = async (controller, req) => {
 describe('recipe-based inventory management', () => {
   beforeAll(async () => {
     await setup();
+    await Hotel.create({
+      _id: hotelId,
+      name: 'Recipe Inventory Hotel',
+      slug: `recipe-${hotelId.toString().slice(-8)}`,
+      email: `recipe-${hotelId}@example.com`,
+      phone: '5551234567',
+      address: '1 Test Road',
+      city: 'Test City',
+      state: 'Test State',
+      postalCode: '00000',
+      fbTaxPercent: 5
+    });
     [gramUnit, kilogramUnit] = await Promise.all([
       Unit.create({
         hotelId, name: 'Gram', symbol: 'g', category: 'weight', isStandard: true,
@@ -1636,5 +1648,120 @@ describe('recipe-based inventory management', () => {
       estimatedProfitWhole: null,
       foodCostPercent: null
     });
+  });
+
+  it('reports recipe sales, order logs, and ingredient stock from orders', async () => {
+    const property = await Property.create({
+      hotelId,
+      name: 'Recipe Sales Property',
+      code: `RSP${new mongoose.Types.ObjectId().toString().slice(-5)}`,
+      address: '1 Test Road',
+      city: 'Test City',
+      state: 'Test State',
+      phone: '5551234567'
+    });
+    const category = await MenuCategory.create({ hotelId, name: 'Recipe Sales' });
+    const menuItem = await MenuItem.create({
+      hotelId,
+      categoryId: category._id,
+      name: 'Tomato Kootu',
+      price: 50
+    });
+    const tomato = await InventoryItem.create({
+      hotelId,
+      propertyId: property._id,
+      name: 'Tomato',
+      code: `TOM${new mongoose.Types.ObjectId().toString().slice(-5)}`,
+      inventoryType: 'raw_material',
+      unit: 'kg',
+      baseUnit: 'kg',
+      unitCost: 1,
+      currentStock: 8
+    });
+    const recipe = await InventoryRecipe.create({
+      hotelId,
+      propertyId: property._id,
+      menuItemId: menuItem._id,
+      recipeName: 'Tomato Kootu',
+      productionMode: 'made_to_order',
+      expectedProductionYield: 1,
+      version: 1,
+      isActive: true,
+      ingredients: [{
+        itemId: tomato._id,
+        quantity: 1,
+        unit: 'kg',
+        conversionFactor: 1,
+        baseUnit: 'kg'
+      }],
+      createdBy: actorId
+    });
+    const served = await FoodOrder.create({
+      hotelId,
+      propertyId: property._id,
+      orderNumber: `SAL${new mongoose.Types.ObjectId().toString().slice(-8)}`,
+      status: 'served',
+      items: [{ menuItemId: menuItem._id, name: 'Tomato Kootu', quantity: 2, unitPrice: 50, amount: 100 }],
+      subtotal: 100,
+      totalAmount: 100
+    });
+    await FoodOrder.create({
+      hotelId,
+      propertyId: property._id,
+      orderNumber: `PEN${new mongoose.Types.ObjectId().toString().slice(-8)}`,
+      status: 'preparing',
+      items: [{ menuItemId: menuItem._id, name: 'Tomato Kootu', quantity: 1, unitPrice: 50, amount: 50 }],
+      subtotal: 50,
+      totalAmount: 50
+    });
+    await FoodOrder.create({
+      hotelId,
+      propertyId: property._id,
+      orderNumber: `CAN${new mongoose.Types.ObjectId().toString().slice(-8)}`,
+      status: 'cancelled',
+      items: [{ menuItemId: menuItem._id, name: 'Tomato Kootu', quantity: 4, unitPrice: 50, amount: 200 }],
+      subtotal: 200,
+      totalAmount: 200
+    });
+    await RecipeConsumption.create({
+      hotelId,
+      propertyId: property._id,
+      orderId: served._id,
+      orderNumber: served.orderNumber,
+      status: 'deducted',
+      ingredients: [{
+        itemId: tomato._id,
+        menuItemId: menuItem._id,
+        menuItemName: 'Tomato Kootu',
+        recipeVersion: 1,
+        quantity: 2,
+        unit: 'kg',
+        baseUnit: 'kg',
+        unitCost: 1,
+        totalCost: 2
+      }]
+    });
+
+    const response = await invoke(getRecipes, requestFor({ propertyId: property._id }));
+    const tracked = response.body.data.find((entry) => String(entry._id) === String(recipe._id));
+
+    expect(response.statusCode).toBe(200);
+    expect(tracked.sales).toMatchObject({
+      orderedQuantity: 3,
+      soldQuantity: 2,
+      pendingQuantity: 1,
+      orderCount: 2
+    });
+    expect(tracked.sales.ingredients[0]).toMatchObject({
+      name: 'Tomato',
+      totalStock: 10,
+      usedQuantity: 2,
+      remainingQuantity: 8
+    });
+    expect(tracked.sales.orders.find((order) => order.status === 'served').ingredients[0]).toMatchObject({
+      name: 'Tomato',
+      quantity: 2
+    });
+    expect(tracked.sales.orders.find((order) => order.status === 'preparing').ingredients).toEqual([]);
   });
 });

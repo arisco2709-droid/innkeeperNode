@@ -1463,6 +1463,185 @@ export const reviewDepartmentRequest = async (req, res, next) => {
   }
 };
 
+const roundTrackedQuantity = (value) => Math.round((Number(value) + Number.EPSILON) * 1000) / 1000;
+
+const attachRecipeOrderTracking = async (req, recipes) => {
+  const menuIds = [...new Set(recipes.map((recipe) => String(recipe.menuItemId?._id || recipe.menuItemId))
+    .filter((id) => mongoose.isValidObjectId(id)))];
+  const scope = tenantFilter(req);
+  const [orders, consumptions] = menuIds.length
+    ? await Promise.all([
+      FoodOrder.find({
+        ...scope,
+        status: { $ne: 'cancelled' },
+        'items.menuItemId': { $in: menuIds }
+      }).select('orderNumber status createdAt items tableNumber roomNumber').sort({ createdAt: -1 }).lean(),
+      RecipeConsumption.find({
+        ...scope,
+        status: 'deducted',
+        'ingredients.menuItemId': { $in: menuIds }
+      }).select('orderId orderNumber ingredients deductedAt').lean()
+    ])
+    : [[], []];
+  const consumptionByOrder = new Map(consumptions.map((entry) => [String(entry.orderId), entry]));
+  const activeRecipeByMenu = new Map();
+  for (const recipe of recipes) {
+    if (!recipe.isActive) continue;
+    const menuId = String(recipe.menuItemId?._id || recipe.menuItemId);
+    const key = `${menuId}:${recipe.productionMode || 'made_to_order'}`;
+    const current = activeRecipeByMenu.get(key);
+    if (!current || Number(recipe.version) > Number(current.version)) activeRecipeByMenu.set(key, recipe);
+  }
+  const tracking = new Map();
+  const ensureTracking = (recipe) => {
+    const id = String(recipe._id);
+    if (!tracking.has(id)) {
+      tracking.set(id, { orderedQuantity: 0, soldQuantity: 0, pendingQuantity: 0, orders: [], ingredientUse: new Map() });
+    }
+    return tracking.get(id);
+  };
+
+  for (const order of orders) {
+    const consumption = consumptionByOrder.get(String(order._id));
+    for (const line of order.items || []) {
+      const menuId = String(line.menuItemId?._id || line.menuItemId);
+      if (!menuIds.includes(menuId)) continue;
+      const quantity = Number(line.quantity) || 0;
+      if (quantity <= 0) continue;
+      const consumedLines = (consumption?.ingredients || []).filter((entry) => String(entry.menuItemId) === menuId);
+      const consumedVersion = consumedLines[0]?.recipeVersion;
+      let recipe = consumedVersion == null
+        ? null
+        : recipes.find((entry) => String(entry.menuItemId?._id || entry.menuItemId) === menuId
+          && Number(entry.version) === Number(consumedVersion));
+      if (!recipe) {
+        const mode = line.fulfillmentSource === 'batch_production' ? 'batch_production' : 'made_to_order';
+        recipe = activeRecipeByMenu.get(`${menuId}:${mode}`) || activeRecipeByMenu.get(`${menuId}:made_to_order`);
+      }
+      if (!recipe) continue;
+      const bucket = ensureTracking(recipe);
+      bucket.orderedQuantity += quantity;
+      if (order.status === 'served') bucket.soldQuantity += quantity;
+      else bucket.pendingQuantity += quantity;
+      const ingredientLines = consumedLines
+        .filter((entry) => Number(entry.recipeVersion) === Number(recipe.version))
+        .map((entry) => ({
+          itemId: String(entry.itemId?._id || entry.itemId),
+          quantity: Number(entry.quantity) || 0,
+          unit: entry.baseUnit || entry.unit || ''
+        }));
+      for (const ingredient of ingredientLines) {
+        const used = bucket.ingredientUse.get(ingredient.itemId) || { quantity: 0, unit: ingredient.unit };
+        used.quantity += ingredient.quantity;
+        if (ingredient.unit) used.unit = ingredient.unit;
+        bucket.ingredientUse.set(ingredient.itemId, used);
+      }
+      bucket.orders.push({
+        orderId: order._id,
+        orderNumber: order.orderNumber,
+        status: order.status,
+        quantity,
+        createdAt: order.createdAt,
+        tableNumber: order.tableNumber || '',
+        roomNumber: order.roomNumber || '',
+        ingredients: ingredientLines
+      });
+    }
+  }
+
+  const ingredientIds = new Set();
+  for (const recipe of recipes) {
+    for (const ingredient of recipe.ingredients || []) {
+      const itemId = String(ingredient.itemId?._id || ingredient.itemId || '');
+      if (mongoose.isValidObjectId(itemId)) ingredientIds.add(itemId);
+    }
+  }
+  for (const bucket of tracking.values()) {
+    for (const itemId of bucket.ingredientUse.keys()) ingredientIds.add(itemId);
+  }
+  const itemIdList = [...ingredientIds];
+  const objectIds = itemIdList.map((id) => new mongoose.Types.ObjectId(id));
+  const [items, batchTotals] = itemIdList.length
+    ? await Promise.all([
+      InventoryItem.find({ _id: { $in: objectIds }, ...scope }).select('name baseUnit unit currentStock').lean(),
+      InventoryBatch.aggregate([
+        {
+          $match: {
+            hotelId: new mongoose.Types.ObjectId(String(scope.hotelId)),
+            ...(scope.propertyId ? { propertyId: new mongoose.Types.ObjectId(String(scope.propertyId)) } : {}),
+            itemId: { $in: objectIds }
+          }
+        },
+        { $group: { _id: '$itemId', remaining: { $sum: '$remainingQuantity' }, batches: { $sum: 1 } } }
+      ])
+    ])
+    : [[], []];
+  const itemById = new Map(items.map((item) => [String(item._id), item]));
+  const batchById = new Map(batchTotals.map((row) => [String(row._id), row]));
+  const onHandFor = (itemId) => {
+    const batch = batchById.get(itemId);
+    if (batch?.batches > 0) return Number(batch.remaining) || 0;
+    return Number(itemById.get(itemId)?.currentStock) || 0;
+  };
+  const ingredientName = (itemId, fallback) => itemById.get(itemId)?.name || fallback?.name || 'Ingredient';
+
+  for (const recipe of recipes) {
+    const bucket = tracking.get(String(recipe._id));
+    const seen = new Set();
+    const ingredients = [];
+    for (const ingredient of recipe.ingredients || []) {
+      const itemId = String(ingredient.itemId?._id || ingredient.itemId || '');
+      if (!mongoose.isValidObjectId(itemId) || seen.has(itemId)) continue;
+      seen.add(itemId);
+      const item = itemById.get(itemId);
+      const used = bucket?.ingredientUse.get(itemId);
+      const onHand = onHandFor(itemId);
+      const usedQuantity = used?.quantity || 0;
+      const populated = typeof ingredient.itemId === 'object' ? ingredient.itemId : null;
+      ingredients.push({
+        itemId,
+        name: ingredientName(itemId, populated),
+        unit: used?.unit || item?.baseUnit || item?.unit || populated?.baseUnit || populated?.unit || ingredient.unit || '',
+        totalStock: roundTrackedQuantity(onHand + usedQuantity),
+        usedQuantity: roundTrackedQuantity(usedQuantity),
+        remainingQuantity: roundTrackedQuantity(onHand)
+      });
+    }
+    if (bucket) {
+      for (const [itemId, used] of bucket.ingredientUse) {
+        if (seen.has(itemId)) continue;
+        const onHand = onHandFor(itemId);
+        const item = itemById.get(itemId);
+        ingredients.push({
+          itemId,
+          name: ingredientName(itemId),
+          unit: used.unit || item?.baseUnit || item?.unit || '',
+          totalStock: roundTrackedQuantity(onHand + used.quantity),
+          usedQuantity: roundTrackedQuantity(used.quantity),
+          remainingQuantity: roundTrackedQuantity(onHand)
+        });
+      }
+    }
+    const orderRows = bucket?.orders || [];
+    recipe.sales = {
+      orderedQuantity: roundTrackedQuantity(bucket?.orderedQuantity || 0),
+      soldQuantity: roundTrackedQuantity(bucket?.soldQuantity || 0),
+      pendingQuantity: roundTrackedQuantity(bucket?.pendingQuantity || 0),
+      orderCount: new Set(orderRows.map((order) => String(order.orderId))).size,
+      orders: orderRows.map((order) => ({
+        ...order,
+        quantity: roundTrackedQuantity(order.quantity),
+        ingredients: order.ingredients.map((line) => ({
+          ...line,
+          name: ingredientName(line.itemId),
+          quantity: roundTrackedQuantity(line.quantity)
+        }))
+      })),
+      ingredients
+    };
+  }
+};
+
 export const getRecipes = async (req, res, next) => {
   try {
     const filter = tenantFilter(req);
@@ -1595,6 +1774,10 @@ export const getRecipes = async (req, res, next) => {
           : null
       };
     });
+    await attachRecipeOrderTracking(req, data);
+    delete req.headers['if-none-match'];
+    delete req.headers['if-modified-since'];
+    res.set('Cache-Control', 'no-store');
     res.json({ success: true, data });
   } catch (err) {
     next(err);
