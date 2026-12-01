@@ -35,22 +35,28 @@ const resolveRestaurantProperty = async (req, res) => {
   return property._id;
 };
 
-const getMenuItemPrice = (menuItem, diningType) => {
-  if (diningType === 'ac') {
-    return menuItem.acPricingEnabled === true && Number.isFinite(menuItem.acPrice)
-      ? menuItem.acPrice
-      : null;
-  }
-  if (menuItem.nonAcPricingEnabled === false) return null;
-  const price = menuItem.nonAcPrice ?? menuItem.price;
+const finiteMenuPrice = (value) => {
+  const price = Number(value);
   return Number.isFinite(price) ? price : null;
+};
+
+const getMenuItemPrice = (menuItem, diningType) => {
+  const nonAcPrice = menuItem.nonAcPricingEnabled === false
+    ? null
+    : finiteMenuPrice(menuItem.nonAcPrice ?? menuItem.price);
+  if (diningType === 'ac') {
+    if (menuItem.acPricingEnabled !== true) return null;
+    return finiteMenuPrice(menuItem.acPrice) ?? nonAcPrice;
+  }
+  return nonAcPrice;
 };
 
 const validateMenuItemPricing = (pricing, currentItem = null) => {
   const { acPricingEnabled, acPrice, nonAcPricingEnabled, nonAcPrice, price } = pricing;
   for (const [field, value] of Object.entries({ acPrice, nonAcPrice, price })) {
-    if (value !== undefined && (value === null || (typeof value === 'string' && !value.trim())
-      || !Number.isFinite(Number(value)) || Number(value) < 0)) {
+    if (value === undefined || (field === 'acPrice' && value === null)) continue;
+    if (value === null || (typeof value === 'string' && !value.trim())
+      || !Number.isFinite(Number(value)) || Number(value) < 0) {
       return `${field} must be a non-negative number.`;
     }
   }
@@ -58,9 +64,6 @@ const validateMenuItemPricing = (pricing, currentItem = null) => {
     if (value !== undefined && typeof value !== 'boolean') {
       return `${field} must be a boolean.`;
     }
-  }
-  if (acPricingEnabled === true && acPrice === undefined && currentItem?.acPrice == null) {
-    return 'An AC price is required when AC pricing is enabled.';
   }
   if (nonAcPricingEnabled === true && nonAcPrice === undefined && price === undefined
     && currentItem?.nonAcPrice == null && currentItem?.price == null) {
@@ -77,6 +80,18 @@ const getMenuItemTaxPercent = (body) => {
     ? taxPercent
     : null;
 };
+
+const foodAndBeverageTaxPercent = async (hotelId) => {
+  const hotel = await Hotel.findById(hotelId).select('fbTaxPercent').lean();
+  const taxPercent = Number(hotel?.fbTaxPercent);
+  return Number.isFinite(taxPercent) && taxPercent >= 0 && taxPercent <= 100
+    ? taxPercent
+    : 0;
+};
+
+const foodAndBeverageTaxAmount = (subtotal, taxPercent) => (
+  Math.round(Number(subtotal || 0) * (Number(taxPercent || 0) / 100) * 100) / 100
+);
 
 const validateMenuItemDiscount = (discount, currentItem = null) => {
   const discountType = discount.discountType ?? currentItem?.discountType ?? 'none';
@@ -351,7 +366,7 @@ export const createMenuItem = async (req, res, next) => {
     if (discountError) {
       return res.status(400).json({ success: false, message: discountError });
     }
-    const legacyPrice = req.body.nonAcPrice ?? req.body.price ?? req.body.acPrice ?? 0;
+    const legacyPrice = req.body.nonAcPrice ?? req.body.price ?? 0;
     const item = await MenuItem.create({
       ...req.body,
       price: legacyPrice,

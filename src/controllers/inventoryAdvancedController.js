@@ -1525,11 +1525,58 @@ const attachRecipeOrderTracking = async (req, recipes) => {
       else bucket.pendingQuantity += quantity;
       const ingredientLines = consumedLines
         .filter((entry) => Number(entry.recipeVersion) === Number(recipe.version))
-        .map((entry) => ({
-          itemId: String(entry.itemId?._id || entry.itemId),
-          quantity: Number(entry.quantity) || 0,
-          unit: entry.baseUnit || entry.unit || ''
-        }));
+        .map((entry) => {
+          const itemId = String(entry.itemId?._id || entry.itemId);
+          const recipeIngredient = (recipe.ingredients || []).find((ingredient) => (
+            String(ingredient.itemId?._id || ingredient.itemId) === itemId
+          ));
+          const enteredQuantity = Number(entry.enteredQuantity);
+          const hasEntered = Number.isFinite(enteredQuantity) && enteredQuantity > 0;
+          const baseQuantity = Number(entry.quantity) || 0;
+          const baseUnit = entry.baseUnit || entry.unit || recipeIngredient?.baseUnit || '';
+          const reducedQuantity = hasEntered ? enteredQuantity : baseQuantity;
+          const reducedUnit = hasEntered
+            ? (entry.enteredUnit || recipeIngredient?.unit || baseUnit)
+            : baseUnit;
+          const perServingQuantity = hasEntered && quantity > 0
+            ? enteredQuantity / quantity
+            : (Number(recipeIngredient?.quantity) || null);
+          const perServingUnit = hasEntered
+            ? (entry.enteredUnit || recipeIngredient?.unit || reducedUnit)
+            : (recipeIngredient?.unit || reducedUnit);
+          return {
+            itemId,
+            quantity: baseQuantity,
+            unit: baseUnit,
+            reducedQuantity,
+            reducedUnit,
+            perServingQuantity,
+            perServingUnit,
+            baseQuantity,
+            baseUnit,
+            deducted: true
+          };
+        });
+      const plannedIngredients = ingredientLines.length
+        ? []
+        : (recipe.ingredients || []).filter((ingredient) => !ingredient.optional).map((ingredient) => {
+          const itemId = String(ingredient.itemId?._id || ingredient.itemId || '');
+          const perServingQuantity = Number(ingredient.quantity) || 0;
+          const perServingUnit = ingredient.unit || '';
+          const factor = Number(ingredient.conversionFactor) || 1;
+          return {
+            itemId,
+            quantity: perServingQuantity * quantity * factor,
+            unit: ingredient.baseUnit || perServingUnit,
+            reducedQuantity: perServingQuantity * quantity,
+            reducedUnit: perServingUnit,
+            perServingQuantity,
+            perServingUnit,
+            baseQuantity: perServingQuantity * quantity * factor,
+            baseUnit: ingredient.baseUnit || perServingUnit,
+            deducted: false
+          };
+        }).filter((line) => mongoose.isValidObjectId(line.itemId));
       for (const ingredient of ingredientLines) {
         const used = bucket.ingredientUse.get(ingredient.itemId) || { quantity: 0, unit: ingredient.unit };
         used.quantity += ingredient.quantity;
@@ -1544,7 +1591,8 @@ const attachRecipeOrderTracking = async (req, recipes) => {
         createdAt: order.createdAt,
         tableNumber: order.tableNumber || '',
         roomNumber: order.roomNumber || '',
-        ingredients: ingredientLines
+        ingredients: ingredientLines,
+        plannedIngredients
       });
     }
   }
@@ -1561,21 +1609,35 @@ const attachRecipeOrderTracking = async (req, recipes) => {
   }
   const itemIdList = [...ingredientIds];
   const objectIds = itemIdList.map((id) => new mongoose.Types.ObjectId(id));
-  const [items, batchTotals] = itemIdList.length
+  const deductedOrderIds = [...new Set([...tracking.values()].flatMap((bucket) => bucket.orders
+    .filter((order) => order.ingredients?.length)
+    .map((order) => order.orderId)))];
+  const [items, batchTotals, movements] = (itemIdList.length || deductedOrderIds.length)
     ? await Promise.all([
-      InventoryItem.find({ _id: { $in: objectIds }, ...scope }).select('name baseUnit unit currentStock').lean(),
-      InventoryBatch.aggregate([
-        {
-          $match: {
-            hotelId: new mongoose.Types.ObjectId(String(scope.hotelId)),
-            ...(scope.propertyId ? { propertyId: new mongoose.Types.ObjectId(String(scope.propertyId)) } : {}),
-            itemId: { $in: objectIds }
-          }
-        },
-        { $group: { _id: '$itemId', remaining: { $sum: '$remainingQuantity' }, batches: { $sum: 1 } } }
-      ])
+      itemIdList.length
+        ? InventoryItem.find({ _id: { $in: objectIds }, ...scope }).select('name baseUnit unit currentStock').lean()
+        : [],
+      itemIdList.length
+        ? InventoryBatch.aggregate([
+          {
+            $match: {
+              hotelId: new mongoose.Types.ObjectId(String(scope.hotelId)),
+              ...(scope.propertyId ? { propertyId: new mongoose.Types.ObjectId(String(scope.propertyId)) } : {}),
+              itemId: { $in: objectIds }
+            }
+          },
+          { $group: { _id: '$itemId', remaining: { $sum: '$remainingQuantity' }, batches: { $sum: 1 } } }
+        ])
+        : [],
+      deductedOrderIds.length
+        ? StockMovement.find({
+          ...scope,
+          movementType: 'recipe_consumption',
+          orderId: { $in: deductedOrderIds }
+        }).select('orderId itemId previousStock newStock quantity baseUnit').lean()
+        : []
     ])
-    : [[], []];
+    : [[], [], []];
   const itemById = new Map(items.map((item) => [String(item._id), item]));
   const batchById = new Map(batchTotals.map((row) => [String(row._id), row]));
   const onHandFor = (itemId) => {
@@ -1584,6 +1646,72 @@ const attachRecipeOrderTracking = async (req, recipes) => {
     return Number(itemById.get(itemId)?.currentStock) || 0;
   };
   const ingredientName = (itemId, fallback) => itemById.get(itemId)?.name || fallback?.name || 'Ingredient';
+  const movementByOrderItem = new Map(movements.map((movement) => [`${movement.orderId}:${movement.itemId}`, movement]));
+  const snapshotByOrderItem = new Map();
+  for (const bucket of tracking.values()) {
+    const missingByItem = new Map();
+    for (const order of bucket.orders) {
+      for (const line of order.ingredients || []) {
+        const key = `${order.orderId}:${line.itemId}`;
+        const movement = movementByOrderItem.get(key);
+        if (!movement) {
+          const missing = missingByItem.get(line.itemId) || [];
+          missing.push({ order, line });
+          missingByItem.set(line.itemId, missing);
+          continue;
+        }
+        const reduced = Number(line.baseQuantity ?? line.quantity) || 0;
+        const before = Number(movement.previousStock) || 0;
+        const movementQuantity = Number(movement.quantity) || 0;
+        const after = Math.abs(movementQuantity - reduced) <= 0.001
+          ? Number(movement.newStock) || 0
+          : before - reduced;
+        snapshotByOrderItem.set(key, {
+          stockBefore: before,
+          stockReduced: reduced,
+          stockAfter: after,
+          stockUnit: movement.baseUnit || line.baseUnit || line.unit || ''
+        });
+      }
+    }
+    for (const [itemId, entries] of missingByItem) {
+      const covered = bucket.orders.some((order) => (order.ingredients || []).some((line) => (
+        line.itemId === itemId && movementByOrderItem.has(`${order.orderId}:${itemId}`)
+      )));
+      if (covered) continue;
+      const ordered = [...entries].sort((left, right) => new Date(right.order.createdAt) - new Date(left.order.createdAt));
+      let after = onHandFor(itemId);
+      for (const entry of ordered) {
+        const reduced = Number(entry.line.baseQuantity ?? entry.line.quantity) || 0;
+        const before = after + reduced;
+        snapshotByOrderItem.set(`${entry.order.orderId}:${itemId}`, {
+          stockBefore: before,
+          stockReduced: reduced,
+          stockAfter: after,
+          stockUnit: entry.line.baseUnit || entry.line.unit || ''
+        });
+        after = before;
+      }
+    }
+  }
+  const decorateTrackedLine = (order, line) => {
+    const snapshot = snapshotByOrderItem.get(`${order.orderId}:${line.itemId}`);
+    const onHand = onHandFor(line.itemId);
+    const stockBefore = snapshot ? snapshot.stockBefore : (line.deducted ? null : onHand);
+    const stockAfter = snapshot ? snapshot.stockAfter : (line.deducted ? null : onHand);
+    return {
+      ...line,
+      name: ingredientName(line.itemId),
+      quantity: roundTrackedQuantity(line.quantity),
+      reducedQuantity: roundTrackedQuantity(line.reducedQuantity),
+      perServingQuantity: line.perServingQuantity == null ? null : roundTrackedQuantity(line.perServingQuantity),
+      baseQuantity: roundTrackedQuantity(line.baseQuantity),
+      stockBefore: stockBefore == null ? null : roundTrackedQuantity(stockBefore),
+      stockReduced: snapshot ? roundTrackedQuantity(snapshot.stockReduced) : null,
+      stockAfter: stockAfter == null ? null : roundTrackedQuantity(stockAfter),
+      stockUnit: snapshot?.stockUnit || line.baseUnit || line.unit || ''
+    };
+  };
 
   for (const recipe of recipes) {
     const bucket = tracking.get(String(recipe._id));
@@ -1631,11 +1759,8 @@ const attachRecipeOrderTracking = async (req, recipes) => {
       orders: orderRows.map((order) => ({
         ...order,
         quantity: roundTrackedQuantity(order.quantity),
-        ingredients: order.ingredients.map((line) => ({
-          ...line,
-          name: ingredientName(line.itemId),
-          quantity: roundTrackedQuantity(line.quantity)
-        }))
+        ingredients: order.ingredients.map((line) => decorateTrackedLine(order, line)),
+        plannedIngredients: (order.plannedIngredients || []).map((line) => decorateTrackedLine(order, line))
       })),
       ingredients
     };
@@ -1724,14 +1849,17 @@ export const getRecipes = async (req, res, next) => {
           ? Number(priceValue)
           : null;
       };
-      const acSellingPrice = getDiningPrice(
-        recipe.menuItemId?.acPricingEnabled === true,
-        recipe.menuItemId?.acPrice
-      );
       const nonAcSellingPrice = getDiningPrice(
         recipe.menuItemId?.nonAcPricingEnabled !== false,
         recipe.menuItemId?.nonAcPrice,
         recipe.menuItemId?.price
+      );
+      const acOwnPrice = getDiningPrice(
+        recipe.menuItemId?.acPricingEnabled === true,
+        recipe.menuItemId?.acPrice
+      );
+      const acSellingPrice = acOwnPrice ?? (
+        recipe.menuItemId?.acPricingEnabled === true ? nonAcSellingPrice : null
       );
       const getDiningProfit = (diningSellingPrice) => ({
         sellingPrice: diningSellingPrice,

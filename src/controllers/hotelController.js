@@ -23,12 +23,13 @@ export const updateHotelProfile = async (req, res, next) => {
   try {
     const allowedFields = [
       'name', 'phone', 'address', 'city', 'state', 'country', 'postalCode',
-      'logo', 'taxNumber', 'currency', 'timezone', 'checkInTime', 'checkOutTime',
+      'logo', 'taxNumber', 'fbTaxPercent', 'currency', 'timezone', 'checkInTime', 'checkOutTime',
       'allowCustomCheckInTime', 'allowCustomCheckOutTime', 'cancellationPolicy', 'invoicePrefix'
     ];
 
     const updates = {};
     for (const field of allowedFields) {
+      if (field === 'fbTaxPercent') continue;
       const value = req.body[field];
       if (value !== undefined && value !== null) {
         updates[field] = value;
