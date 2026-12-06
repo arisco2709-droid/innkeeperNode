@@ -7,6 +7,7 @@ import {
   getStaffDesignations,
   createStaff,
   updateStaff,
+  resendStaffInvite,
   getShifts,
   createShift,
   updateShift,
@@ -67,6 +68,7 @@ router.get('/salary/export',   authorizeRoles(ROLES.HOTEL_ADMIN), exportSalaryCs
 router.post('/salary/process', authorizeRoles(ROLES.HOTEL_ADMIN), processSalary);
 
 // ── Staff by ID — parameterised routes LAST ───────────────────────────────────
+router.post('/:id/resend-invite', authorizeRoles(ROLES.HOTEL_ADMIN), resendStaffInvite);
 router.get('/:id',   getStaffById);
 router.patch('/:id', authorizeRoles(ROLES.HOTEL_ADMIN), validatePhoneFields({ path: 'phone' }), updateStaff);
 

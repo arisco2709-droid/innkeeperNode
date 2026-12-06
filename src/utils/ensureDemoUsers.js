@@ -78,13 +78,23 @@ export const ensureDemoUsers = async () => {
       country: 'United States',
       postalCode: '33139',
       status: HOTEL_STATUS.ACTIVE,
-      currency: 'USD',
+      currency: 'INR',
+      timezone: 'Asia/Kolkata',
       currentPlanId: starterPlan._id,
       subscriptionStatus: SUBSCRIPTION_STATUS.ACTIVE
     });
-  } else if (grandRegal.status !== HOTEL_STATUS.ACTIVE) {
-    grandRegal.status = HOTEL_STATUS.ACTIVE;
-    await grandRegal.save();
+  } else {
+    let hotelChanged = false;
+    if (grandRegal.status !== HOTEL_STATUS.ACTIVE) {
+      grandRegal.status = HOTEL_STATUS.ACTIVE;
+      hotelChanged = true;
+    }
+    // Demo / local hotels should punch in India time
+    if (grandRegal.timezone !== 'Asia/Kolkata') {
+      grandRegal.timezone = 'Asia/Kolkata';
+      hotelChanged = true;
+    }
+    if (hotelChanged) await grandRegal.save();
   }
 
   let regalProperty = await Property.findOne({ hotelId: grandRegal._id });

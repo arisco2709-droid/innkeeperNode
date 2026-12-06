@@ -5,20 +5,38 @@ import { StaffSalary } from '../../models/StaffSalary.js';
 import { StaffProfile } from '../../models/StaffProfile.js';
 import { StaffTaxConfig } from '../../models/StaffTaxConfig.js';
 import { StaffBulkUploadsLog } from '../../models/StaffBulkUploadsLog.js';
+import { Shift } from '../../models/Shift.js';
 import { validateBasicPercent } from '../../services/payroll/payrollFormulas.js';
+import { ensureHotelStaffSalariesSynced } from '../../services/payroll/staffSalarySync.js';
 
 export const getStaffSalaryData = async (req, res, next) => {
   try {
     const { staffId, activeOnly } = req.body || req.query || {};
+    // Keep Employees page in sync with Staff directory
+    await ensureHotelStaffSalariesSynced(req.hotelId);
+
     const filter = { hotelId: req.hotelId };
     if (staffId) filter.staffId = staffId;
     if (activeOnly !== false && activeOnly !== 'false') filter.isActive = true;
 
-    const data = await StaffSalary.find(filter)
+    const rows = await StaffSalary.find(filter)
       .populate('staffId')
       .populate('userId', 'name email phone')
       .populate('weekOff')
       .sort({ updatedAt: -1 });
+
+    const shiftUserIds = new Set(
+      (await Shift.distinct('userId', {
+        hotelId: req.hotelId,
+        status: { $ne: 'cancelled' }
+      })).map(String)
+    );
+
+    const data = rows.map((row) => {
+      const item = row.toObject();
+      item.shiftConfigured = shiftUserIds.has(String(row.userId?._id || row.userId));
+      return item;
+    });
 
     res.json({ success: true, data });
   } catch (err) {
@@ -270,6 +288,7 @@ export const viewBulkUploadLogs = async (req, res, next) => {
 
 export const getPayrollStaffData = async (req, res, next) => {
   try {
+    await ensureHotelStaffSalariesSynced(req.hotelId);
     const profiles = await StaffProfile.find({
       hotelId: req.hotelId,
       status: { $ne: 'terminated' }

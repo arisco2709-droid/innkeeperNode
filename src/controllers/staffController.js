@@ -1,24 +1,257 @@
 import dayjs from 'dayjs';
 import {
-  User, StaffProfile, Shift, Attendance, AttendanceLocationAudit,
-  SalaryRecord, Expense, LeaveRequest, SalaryAdvance, Hotel
+  User, StaffProfile, Shift, Attendance,
+  SalaryRecord, Expense, LeaveRequest, SalaryAdvance, Hotel,
+  StaffSalary, StaffTaxConfig
 } from '../models/index.js';
 import { getLeaveAttendanceForDate } from './leaveController.js';
 import { HOTEL_STAFF_ROLES, ROLES } from '../config/constants.js';
 import { generateReference } from '../utils/reference.js';
 import { logAudit } from '../services/auditService.js';
 import { notifyHotelOperations } from '../services/notificationService.js';
-import { validateAttendanceLocation } from '../services/attendanceGeofenceService.js';
+import { syncStaffSalaryFromProfile } from '../services/payroll/staffSalarySync.js';
+import { computeProfessionTax } from '../services/payroll/payrollFormulas.js';
+import { maybeInviteStaffAfterActivation, sendStaffInviteOtp } from '../services/staffInviteService.js';
+import crypto from 'crypto';
+import { getHotelLocalDate, getHotelLocalTime } from '../utils/reservationDates.js';
 
+const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+
+/** Worked hours from punch times. Supports overnight (checkout before check-in clock). */
 const calcHours = (checkInTime, checkOutTime) => {
   if (!checkInTime || !checkOutTime) return 0;
-  const [ih, im] = String(checkInTime).split(':').map(Number);
-  const [oh, om] = String(checkOutTime).split(':').map(Number);
-  if ([ih, im, oh, om].some((n) => Number.isNaN(n))) return 0;
-  return Math.max(0, Math.round((((oh * 60 + om) - (ih * 60 + im)) / 60) * 100) / 100);
+  const inMins = timeToMinutes(checkInTime);
+  const outMins = timeToMinutes(checkOutTime);
+  if (inMins == null || outMins == null) return 0;
+  let diff = outMins - inMins;
+  if (diff < 0) diff += 24 * 60; // overnight shift
+  return Math.round((diff / 60) * 100) / 100;
 };
 
-const nowTime = () => dayjs().format('HH:mm');
+const timeToMinutes = (hhmm) => {
+  const match = String(hhmm || '').trim().match(/^(\d{1,2}):(\d{2})(?::\d{2})?$/);
+  if (!match) return null;
+  const hours = Number(match[1]);
+  const minutes = Number(match[2]);
+  if (!Number.isFinite(hours) || !Number.isFinite(minutes) || hours > 23 || minutes > 59) return null;
+  return (hours * 60) + minutes;
+};
+
+const resolveHotelTimezone = async (hotelId, fallbackHotel) => {
+  if (fallbackHotel?.timezone) return fallbackHotel.timezone;
+  const hotel = await Hotel.findById(hotelId).select('timezone').lean();
+  return hotel?.timezone || 'UTC';
+};
+
+const resolvePunchClock = async (hotelId, at = new Date(), fallbackHotel) => {
+  const timezone = await resolveHotelTimezone(hotelId, fallbackHotel);
+  const dateOnly = getHotelLocalDate(timezone, at);
+  return {
+    timezone,
+    timestamp: at,
+    time: getHotelLocalTime(timezone, at),
+    attendanceDate: new Date(`${dateOnly}T00:00:00.000Z`)
+  };
+};
+
+const formatLateDuration = (lateMinutes = 0) => {
+  const total = Math.max(0, Math.round(Number(lateMinutes) || 0));
+  if (!total) return '';
+  const hours = Math.floor(total / 60);
+  const minutes = total % 60;
+  if (hours && minutes) return `${hours}h ${minutes}m`;
+  if (hours) return `${hours}h`;
+  return `${minutes}m`;
+};
+
+const resolveStaffShift = async (hotelId, userId, date) => {
+  const shifts = await Shift.find({
+    hotelId,
+    userId,
+    status: { $ne: 'cancelled' }
+  }).sort({ createdAt: -1 }).lean();
+
+  const target = dayjs(date);
+  const dayKey = target.format('YYYY-MM-DD');
+  const weekday = target.day(); // 0=Sun … 6=Sat
+
+  const weekdayShift = shifts.find((shift) => (
+    !shift.isGeneral
+    && Array.isArray(shift.weekdays)
+    && shift.weekdays.includes(weekday)
+  ));
+  if (weekdayShift) return weekdayShift;
+
+  const legacyDateShift = shifts.find((shift) => (
+    !shift.isGeneral
+    && shift.shiftDate
+    && dayjs(shift.shiftDate).format('YYYY-MM-DD') === dayKey
+  ));
+  if (legacyDateShift) return legacyDateShift;
+
+  return shifts.find((shift) => shift.isGeneral) || null;
+};
+
+/** Early or exactly on shift start → present (actual early time kept). 1+ min after start → late. */
+const evaluateCheckInLateness = (checkInTime, shiftStartTime) => {
+  if (!shiftStartTime) {
+    return { status: 'present', lateMinutes: 0, scheduledStartTime: '' };
+  }
+  const checkMinutes = timeToMinutes(checkInTime);
+  const startMinutes = timeToMinutes(shiftStartTime);
+  if (checkMinutes == null || startMinutes == null) {
+    return { status: 'present', lateMinutes: 0, scheduledStartTime: shiftStartTime };
+  }
+  // On time or early — allow and keep the real punch time
+  if (checkMinutes <= startMinutes) {
+    return { status: 'present', lateMinutes: 0, scheduledStartTime: shiftStartTime };
+  }
+  // Even 1 minute past shift start counts as late
+  return {
+    status: 'late',
+    lateMinutes: checkMinutes - startMinutes,
+    scheduledStartTime: shiftStartTime
+  };
+};
+
+const applyAttendanceLateness = async ({
+  hotelId,
+  userId,
+  date,
+  checkInTime,
+  status
+}) => {
+  if (!checkInTime || ['absent', 'on_leave'].includes(status)) {
+    return {
+      status: status || 'present',
+      lateMinutes: 0,
+      scheduledStartTime: ''
+    };
+  }
+
+  const shift = await resolveStaffShift(hotelId, userId, date);
+  const lateness = evaluateCheckInLateness(checkInTime, shift?.startTime);
+  if (status === 'half_day') {
+    return {
+      status: 'half_day',
+      lateMinutes: lateness.lateMinutes,
+      scheduledStartTime: lateness.scheduledStartTime
+    };
+  }
+  return lateness;
+};
+
+/**
+ * Early checkout vs shift end → half_day (even 1 minute before end).
+ * On/after end (including late checkout) → full day OK.
+ */
+const isEarlyCheckout = (checkOutTime, startTime, endTime) => {
+  const out = timeToMinutes(checkOutTime);
+  const start = timeToMinutes(startTime);
+  const end = timeToMinutes(endTime);
+  if (out == null || end == null) return false;
+  if (start != null && end < start) {
+    // Overnight shift: completed when checkout is in [end, start) morning window.
+    return !(out >= end && out < start);
+  }
+  // Strict: 1 minute before shift end is early → half day
+  return out < end;
+};
+
+const evaluateAttendanceStatus = async ({
+  hotelId,
+  userId,
+  date,
+  checkInTime,
+  checkOutTime,
+  forcedStatus
+}) => {
+  if (['absent', 'on_leave'].includes(forcedStatus)) {
+    return {
+      status: forcedStatus,
+      lateMinutes: 0,
+      scheduledStartTime: '',
+      scheduledEndTime: ''
+    };
+  }
+
+  // No clock times → leave (unless admin forced another status already handled)
+  if (!checkInTime && !checkOutTime) {
+    return {
+      status: 'on_leave',
+      lateMinutes: 0,
+      scheduledStartTime: '',
+      scheduledEndTime: ''
+    };
+  }
+
+  const shift = await resolveStaffShift(hotelId, userId, date);
+  const lateness = evaluateCheckInLateness(checkInTime, shift?.startTime);
+
+  if (forcedStatus === 'half_day') {
+    return {
+      status: 'half_day',
+      lateMinutes: lateness.lateMinutes,
+      scheduledStartTime: lateness.scheduledStartTime,
+      scheduledEndTime: shift?.endTime || ''
+    };
+  }
+
+  if (checkOutTime && shift?.endTime && isEarlyCheckout(checkOutTime, shift.startTime, shift.endTime)) {
+    return {
+      status: 'half_day',
+      lateMinutes: lateness.lateMinutes,
+      scheduledStartTime: lateness.scheduledStartTime,
+      scheduledEndTime: shift.endTime
+    };
+  }
+
+  if (forcedStatus === 'late') {
+    return {
+      status: 'late',
+      lateMinutes: Math.max(lateness.lateMinutes, 1),
+      scheduledStartTime: lateness.scheduledStartTime || shift?.startTime || '',
+      scheduledEndTime: shift?.endTime || ''
+    };
+  }
+
+  if (checkInTime && !checkOutTime) {
+    return {
+      ...lateness,
+      scheduledEndTime: shift?.endTime || ''
+    };
+  }
+
+  return {
+    status: lateness.lateMinutes > 0 ? 'late' : 'present',
+    lateMinutes: lateness.lateMinutes,
+    scheduledStartTime: lateness.scheduledStartTime,
+    scheduledEndTime: shift?.endTime || ''
+  };
+};
+
+const assertStaffEligibleForAttendance = async (hotelId, userId, date = new Date()) => {
+  const profile = await StaffProfile.findOne({ hotelId, userId });
+  if (!profile) {
+    return { ok: false, status: 404, message: 'Staff profile not found.' };
+  }
+  if (profile.status !== 'active') {
+    return {
+      ok: false,
+      status: 400,
+      message: 'Staff must be active before attendance can be marked. Activate the profile after assigning a shift.'
+    };
+  }
+  const shift = await resolveStaffShift(hotelId, userId, date);
+  if (!shift) {
+    return {
+      ok: false,
+      status: 400,
+      message: 'Assign a shift first. Attendance is available only after a shift is configured.'
+    };
+  }
+  return { ok: true, profile, shift };
+};
 
 const getLeaveAdjustedAttendanceCounts = async (hotelId, userId, records, start, end) => {
   let absent = records.filter((record) => record.status === 'absent').length;
@@ -62,7 +295,7 @@ export const getStaff = async (req, res, next) => {
     if (status && status !== 'all') filter.status = status;
 
     let staff = await StaffProfile.find(filter)
-      .populate('userId', 'name email role phone isActive')
+      .populate('userId', 'name email role phone isActive mustSetPassword')
       .sort({ createdAt: -1 });
 
     if (search) {
@@ -75,7 +308,20 @@ export const getStaff = async (req, res, next) => {
       );
     }
 
-    res.json({ success: true, data: staff });
+    const shiftUserIds = new Set(
+      (await Shift.distinct('userId', {
+        hotelId: req.hotelId,
+        status: { $ne: 'cancelled' }
+      })).map(String)
+    );
+
+    const data = staff.map((profile) => {
+      const row = profile.toObject();
+      row.shiftConfigured = shiftUserIds.has(String(profile.userId?._id || profile.userId));
+      return row;
+    });
+
+    res.json({ success: true, data });
   } catch (err) {
     next(err);
   }
@@ -177,22 +423,24 @@ export const getStaffById = async (req, res, next) => {
 
 export const createStaff = async (req, res, next) => {
   try {
-    const { name, email, password, role, phone, employeeId, department, designation, salary, joiningDate } = req.body;
+    const { name, email, role, phone, employeeId, department, designation, salary, joiningDate } = req.body;
 
     const existingUser = await User.findOne({ email: email.toLowerCase() });
     if (existingUser) {
       return res.status(409).json({ success: false, message: 'A user with this email already exists.' });
     }
 
+    // Admin does not set a password — staff sets one after invite OTP once they become active (shift assigned).
     const user = await User.create({
       name,
       email: email.toLowerCase(),
-      password: password || 'InnKeeper@2026',
+      password: crypto.randomBytes(24).toString('hex'),
       role: role || ROLES.RECEPTIONIST,
       hotelId: req.hotelId,
       propertyId: req.propertyId,
       phone: phone || '',
-      isActive: true,
+      isActive: false,
+      mustSetPassword: true,
       isEmailVerified: true
     });
 
@@ -208,6 +456,8 @@ export const createStaff = async (req, res, next) => {
       fixedDeductions: Number(req.body.fixedDeductions || 0),
       joiningDate: joiningDate || new Date()
     });
+
+    await syncStaffSalaryFromProfile(profile, { hotelId: req.hotelId });
 
     await logAudit({
       hotelId: req.hotelId,
@@ -251,7 +501,12 @@ export const updateStaff = async (req, res, next) => {
     if (basicSalary !== undefined) profile.basicSalary = Number(basicSalary);
     if (allowances  !== undefined) profile.allowances  = Number(allowances);
     if (fixedDeductions !== undefined) profile.fixedDeductions = Number(fixedDeductions);
-    if (status      !== undefined) profile.status      = status;
+    if (status !== undefined) {
+      const allowedStatuses = ['active', 'on_leave', 'terminated'];
+      profile.status = allowedStatuses.includes(status)
+        ? status
+        : (['inactive', 'resigned'].includes(status) ? 'terminated' : profile.status);
+    }
     await profile.save();
 
     // Update user record too
@@ -262,7 +517,28 @@ export const updateStaff = async (req, res, next) => {
       });
     }
 
-    res.json({ success: true, message: 'Staff profile updated.', data: profile });
+    const payChanged = [salary, basicSalary, allowances, status].some((value) => value !== undefined);
+    if (payChanged) {
+      await syncStaffSalaryFromProfile(profile, { hotelId: req.hotelId, overwritePay: true });
+    } else {
+      await syncStaffSalaryFromProfile(profile, { hotelId: req.hotelId, overwritePay: false });
+    }
+
+    let invite = null;
+    if (status !== undefined && profile.status === 'active') {
+      invite = await maybeInviteStaffAfterActivation(profile.userId);
+    }
+
+    res.json({
+      success: true,
+      message: invite?.sent
+        ? 'Staff profile updated. Invitation OTP emailed to the staff member.'
+        : 'Staff profile updated.',
+      data: profile,
+      invite: invite?.sent
+        ? { sent: true, ...(invite.otp ? { devOtp: invite.otp } : {}) }
+        : undefined
+    });
   } catch (err) {
     next(err);
   }
@@ -272,18 +548,25 @@ export const updateStaff = async (req, res, next) => {
 export const getShifts = async (req, res, next) => {
   try {
     const { userId, startDate, endDate } = req.query;
-    const filter = { hotelId: req.hotelId };
+    const filter = { hotelId: req.hotelId, status: { $ne: 'cancelled' } };
     if (userId) filter.userId = userId;
     if (startDate && endDate) {
-      filter.shiftDate = {
-        $gte: dayjs(startDate).startOf('day').toDate(),
-        $lte: dayjs(endDate).endOf('day').toDate()
-      };
+      filter.$or = [
+        { isGeneral: true },
+        { weekdays: { $exists: true, $ne: [] } },
+        {
+          isGeneral: { $ne: true },
+          shiftDate: {
+            $gte: dayjs(startDate).startOf('day').toDate(),
+            $lte: dayjs(endDate).endOf('day').toDate()
+          }
+        }
+      ];
     }
 
     const shifts = await Shift.find(filter)
       .populate('userId', 'name role')
-      .sort({ shiftDate: -1 });
+      .sort({ isGeneral: -1, createdAt: -1 });
 
     res.json({ success: true, data: shifts });
   } catch (err) {
@@ -293,8 +576,163 @@ export const getShifts = async (req, res, next) => {
 
 export const createShift = async (req, res, next) => {
   try {
-    const shift = await Shift.create({ ...req.body, hotelId: req.hotelId, propertyId: req.propertyId });
-    res.status(201).json({ success: true, data: shift });
+    const isGeneral = Boolean(req.body.isGeneral);
+    if (!req.body.userId) {
+      return res.status(400).json({ success: false, message: 'Staff member is required.' });
+    }
+    if (!req.body.startTime || !req.body.endTime) {
+      return res.status(400).json({ success: false, message: 'Start and end time are required.' });
+    }
+
+    const weekdays = [...new Set(
+      (Array.isArray(req.body.weekdays) ? req.body.weekdays : [])
+        .map((day) => Number(day))
+        .filter((day) => Number.isInteger(day) && day >= 0 && day <= 6)
+    )].sort((a, b) => a - b);
+
+    if (!isGeneral && weekdays.length < 1 && !req.body.shiftDate) {
+      return res.status(400).json({
+        success: false,
+        message: 'Select at least one weekday for a specific shift.'
+      });
+    }
+
+    const payload = {
+      hotelId: req.hotelId,
+      propertyId: req.propertyId,
+      userId: req.body.userId,
+      shiftType: req.body.shiftType || 'general',
+      startTime: req.body.startTime,
+      endTime: req.body.endTime,
+      notes: req.body.notes || '',
+      isGeneral,
+      status: 'scheduled'
+    };
+
+    if (isGeneral) {
+      payload.weekdays = [0, 1, 2, 3, 4, 5, 6];
+      await Shift.updateMany(
+        {
+          hotelId: req.hotelId,
+          userId: payload.userId,
+          isGeneral: true,
+          status: { $ne: 'cancelled' }
+        },
+        { $set: { status: 'cancelled' } }
+      );
+    } else if (weekdays.length) {
+      payload.weekdays = weekdays;
+      // Replace overlapping weekday-specific shifts for this staff member
+      await Shift.updateMany(
+        {
+          hotelId: req.hotelId,
+          userId: payload.userId,
+          isGeneral: { $ne: true },
+          status: { $ne: 'cancelled' },
+          weekdays: { $in: weekdays }
+        },
+        { $set: { status: 'cancelled' } }
+      );
+    } else {
+      // Legacy one-off calendar date support
+      payload.shiftDate = dayjs(req.body.shiftDate).startOf('day').toDate();
+    }
+
+    const shift = await Shift.create(payload);
+
+    let generalShift = null;
+    const remainingWeekdays = [0, 1, 2, 3, 4, 5, 6].filter((day) => !weekdays.includes(day));
+    const wantsGeneralForRemaining = !isGeneral
+      && weekdays.length > 0
+      && remainingWeekdays.length > 0
+      && Boolean(req.body.fillGeneralForRemaining);
+    if (wantsGeneralForRemaining) {
+      const generalStartTime = req.body.generalStartTime || req.body.startTime;
+      const generalEndTime = req.body.generalEndTime || req.body.endTime;
+      if (!generalStartTime || !generalEndTime) {
+        return res.status(400).json({
+          success: false,
+          message: 'Set general start and end time for the remaining weekdays.'
+        });
+      }
+      await Shift.updateMany(
+        {
+          hotelId: req.hotelId,
+          userId: payload.userId,
+          isGeneral: true,
+          status: { $ne: 'cancelled' }
+        },
+        { $set: { status: 'cancelled' } }
+      );
+      generalShift = await Shift.create({
+        hotelId: req.hotelId,
+        propertyId: req.propertyId,
+        userId: payload.userId,
+        shiftType: 'general',
+        startTime: generalStartTime,
+        endTime: generalEndTime,
+        notes: req.body.generalNotes || 'Auto general for unselected weekdays',
+        isGeneral: true,
+        weekdays: [0, 1, 2, 3, 4, 5, 6],
+        status: 'scheduled'
+      });
+    }
+
+    const invite = await maybeInviteStaffAfterActivation(shift.userId);
+    res.status(201).json({
+      success: true,
+      data: shift,
+      generalShift,
+      invite: invite.sent
+        ? {
+          sent: true,
+          simulated: Boolean(invite.simulated),
+          message: invite.simulated
+            ? 'Invite OTP generated (SMTP is in simulation mode — check server log / Dev OTP).'
+            : 'Invitation OTP emailed to the staff member.',
+          ...(invite.otp ? { devOtp: invite.otp } : {})
+        }
+        : { sent: false, reason: invite.reason }
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
+export const resendStaffInvite = async (req, res, next) => {
+  try {
+    const profile = await StaffProfile.findOne({ _id: req.params.id, hotelId: req.hotelId });
+    if (!profile) return res.status(404).json({ success: false, message: 'Staff profile not found.' });
+
+    const shiftCount = await Shift.countDocuments({
+      hotelId: req.hotelId,
+      userId: profile.userId,
+      status: { $ne: 'cancelled' }
+    });
+    if (shiftCount < 1) {
+      return res.status(400).json({
+        success: false,
+        message: 'Assign a shift first. Invitation is sent only after the staff becomes active.'
+      });
+    }
+
+    const user = await User.findById(profile.userId);
+    if (!user) return res.status(404).json({ success: false, message: 'Staff user not found.' });
+    if (!user.mustSetPassword) {
+      return res.status(400).json({ success: false, message: 'This staff member already set a password.' });
+    }
+
+    const invite = await sendStaffInviteOtp(user, { force: true });
+    res.json({
+      success: true,
+      message: invite.simulated
+        ? `Invite OTP generated for ${user.email} (SMTP simulation — use Dev OTP / server log).`
+        : `Invitation OTP sent to ${user.email}.`,
+      data: {
+        simulated: Boolean(invite.simulated),
+        ...(invite.otp ? { devOtp: invite.otp } : {})
+      }
+    });
   } catch (err) {
     next(err);
   }
@@ -418,12 +856,46 @@ export const recordAttendance = async (req, res, next) => {
           checkInTime: '',
           checkOutTime: '',
           workingHours: 0,
+          lateMinutes: 0,
+          scheduledStartTime: '',
           status: 'on_leave',
           notes: `Approved leave: ${leaveType}`
         }
       });
     }
-    const attendanceStatus = status || 'present';
+
+    const requestedStatus = status || 'present';
+    if (!['absent', 'on_leave'].includes(requestedStatus)) {
+      const eligibility = await assertStaffEligibleForAttendance(
+        req.hotelId,
+        attendanceUserId,
+        attendanceDate
+      );
+      if (!eligibility.ok) {
+        return res.status(eligibility.status).json({ success: false, message: eligibility.message });
+      }
+    }
+
+    const resolvedCheckIn = ['absent', 'on_leave'].includes(requestedStatus)
+      ? ''
+      : (checkInTime || '');
+    const resolvedCheckOut = ['absent', 'on_leave'].includes(requestedStatus)
+      ? ''
+      : (checkOutTime || '');
+    const evaluated = await evaluateAttendanceStatus({
+      hotelId: req.hotelId,
+      userId: attendanceUserId,
+      date: attendanceDate,
+      checkInTime: resolvedCheckIn,
+      checkOutTime: resolvedCheckOut,
+      forcedStatus: ['absent', 'on_leave', 'half_day', 'late'].includes(requestedStatus)
+        ? requestedStatus
+        : undefined
+    });
+    const attendanceStatus = evaluated.status;
+    const workingHours = (resolvedCheckIn && resolvedCheckOut)
+      ? calcHours(resolvedCheckIn, resolvedCheckOut)
+      : 0;
 
     // Upsert — if record for this user+date already exists, update it
     const record = await Attendance.findOneAndUpdate(
@@ -432,9 +904,11 @@ export const recordAttendance = async (req, res, next) => {
         hotelId: req.hotelId,
         userId:  attendanceUserId,
         date:    attendanceDate,
-        checkInTime:  checkInTime  || '09:00',
-        checkOutTime: checkOutTime || '',
-        workingHours: calcHours(checkInTime || '09:00', checkOutTime || ''),
+        checkInTime:  resolvedCheckIn,
+        checkOutTime: resolvedCheckOut,
+        workingHours,
+        scheduledStartTime: evaluated.scheduledStartTime,
+        lateMinutes: evaluated.lateMinutes,
         status:  attendanceStatus,
         notes:   notes || ''
       },
@@ -446,7 +920,12 @@ export const recordAttendance = async (req, res, next) => {
       action: 'RECORD_ATTENDANCE',
       entity: 'Attendance',
       entityId: record._id,
-      details: { userId: String(attendanceUserId), date: attendanceDate, status: attendanceStatus },
+      details: {
+        userId: String(attendanceUserId),
+        date: attendanceDate,
+        status: attendanceStatus,
+        lateMinutes: evaluated.lateMinutes
+      },
       req
     });
     res.status(201).json({ success: true, data: record });
@@ -469,6 +948,45 @@ export const updateAttendance = async (req, res, next) => {
       });
     }
     const updates = { ...req.body };
+    const nextCheckIn = updates.checkInTime !== undefined ? updates.checkInTime : existing.checkInTime;
+    const nextStatus = updates.status !== undefined ? updates.status : existing.status;
+    const nextCheckOut = updates.checkOutTime !== undefined ? updates.checkOutTime : existing.checkOutTime;
+
+    if (
+      updates.checkInTime !== undefined
+      || updates.checkOutTime !== undefined
+      || updates.status !== undefined
+    ) {
+      const evaluated = await evaluateAttendanceStatus({
+        hotelId: req.hotelId,
+        userId: existing.userId,
+        date: existing.date,
+        checkInTime: nextCheckIn,
+        checkOutTime: nextCheckOut,
+        forcedStatus: ['absent', 'on_leave', 'half_day', 'late'].includes(nextStatus)
+          ? nextStatus
+          : undefined
+      });
+      updates.scheduledStartTime = evaluated.scheduledStartTime;
+      updates.lateMinutes = evaluated.lateMinutes;
+      if (!['absent', 'on_leave'].includes(nextStatus) || updates.status === undefined) {
+        updates.status = evaluated.status;
+      }
+      if (['absent', 'on_leave'].includes(updates.status)) {
+        updates.lateMinutes = 0;
+        updates.scheduledStartTime = '';
+        updates.workingHours = 0;
+        if (updates.status === 'on_leave' || updates.status === 'absent') {
+          if (updates.checkInTime === undefined && !nextCheckIn) updates.checkInTime = '';
+          if (updates.checkOutTime === undefined && !nextCheckOut) updates.checkOutTime = '';
+        }
+      } else {
+        // Hours only when both punches exist
+        updates.workingHours = (nextCheckIn && nextCheckOut)
+          ? calcHours(nextCheckIn, nextCheckOut)
+          : 0;
+      }
+    }
 
     const record = await Attendance.findOneAndUpdate(
       { _id: req.params.id, hotelId: req.hotelId },
@@ -506,28 +1024,56 @@ export const bulkMarkAttendance = async (req, res, next) => {
         records.map((record) => record.userId),
         attendanceDate
       );
-      // Upsert each provided record
-      const ops = records.map((r) => {
+      const ops = [];
+      for (const r of records) {
         const leaveType = approvedLeave.get(String(r.userId));
-        if (leaveType) return null;
-        return {
-        updateOne: {
-          filter: { hotelId: req.hotelId, userId: r.userId, date: attendanceDate },
-          update: {
-            $set: {
-              hotelId: req.hotelId,
-              userId:       r.userId,
-              date:         attendanceDate,
-              checkInTime:  r.checkInTime  || '09:00',
-              checkOutTime: r.checkOutTime || '',
-              status:       r.status || defaultStatus,
-              notes:        r.notes || ''
-            }
-          },
-          upsert: true
+        if (leaveType) continue;
+        const requestedStatus = r.status || defaultStatus;
+        if (!['absent', 'on_leave'].includes(requestedStatus)) {
+          const eligibility = await assertStaffEligibleForAttendance(
+            req.hotelId,
+            r.userId,
+            attendanceDate
+          );
+          if (!eligibility.ok) continue;
         }
-      };
-      }).filter(Boolean);
+        const resolvedCheckIn = ['absent', 'on_leave'].includes(requestedStatus)
+          ? ''
+          : (r.checkInTime || '');
+        const resolvedCheckOut = ['absent', 'on_leave'].includes(requestedStatus)
+          ? ''
+          : (r.checkOutTime || '');
+        const evaluated = await evaluateAttendanceStatus({
+          hotelId: req.hotelId,
+          userId: r.userId,
+          date: attendanceDate,
+          checkInTime: resolvedCheckIn,
+          checkOutTime: resolvedCheckOut,
+          forcedStatus: ['absent', 'on_leave', 'half_day', 'late'].includes(requestedStatus)
+            ? requestedStatus
+            : undefined
+        });
+        ops.push({
+          updateOne: {
+            filter: { hotelId: req.hotelId, userId: r.userId, date: attendanceDate },
+            update: {
+              $set: {
+                hotelId: req.hotelId,
+                userId: r.userId,
+                date: attendanceDate,
+                checkInTime: resolvedCheckIn,
+                checkOutTime: resolvedCheckOut,
+                workingHours: calcHours(resolvedCheckIn, resolvedCheckOut),
+                scheduledStartTime: evaluated.scheduledStartTime,
+                lateMinutes: evaluated.lateMinutes,
+                status: evaluated.status,
+                notes: r.notes || ''
+              }
+            },
+            upsert: true
+          }
+        });
+      }
       if (ops.length) await Attendance.bulkWrite(ops);
     } else {
       // Mark ALL active staff as defaultStatus for the given date
@@ -537,26 +1083,49 @@ export const bulkMarkAttendance = async (req, res, next) => {
         allStaff.map((staff) => staff.userId),
         attendanceDate
       );
-      const ops = allStaff.map((s) => {
+      const ops = [];
+      for (const s of allStaff) {
         const leaveType = approvedLeave.get(String(s.userId));
-        if (leaveType) return null;
-        return {
-        updateOne: {
-          filter: { hotelId: req.hotelId, userId: s.userId, date: attendanceDate },
-          update: {
-            $set: {
-              hotelId: req.hotelId,
-              userId: s.userId,
-              date: attendanceDate,
-              checkInTime: '09:00',
-              status: defaultStatus,
-              notes: ''
-            }
-          },
-          upsert: true
-        }
-      };
-      }).filter(Boolean);
+        if (leaveType) continue;
+        const shift = await resolveStaffShift(req.hotelId, s.userId, attendanceDate);
+        if (!shift && !['absent', 'on_leave'].includes(defaultStatus)) continue;
+        const resolvedCheckIn = ['absent', 'on_leave'].includes(defaultStatus)
+          ? ''
+          : (shift?.startTime || '');
+        const resolvedCheckOut = ['absent', 'on_leave'].includes(defaultStatus)
+          ? ''
+          : (shift?.endTime || '');
+        const evaluated = await evaluateAttendanceStatus({
+          hotelId: req.hotelId,
+          userId: s.userId,
+          date: attendanceDate,
+          checkInTime: resolvedCheckIn,
+          checkOutTime: resolvedCheckOut,
+          forcedStatus: ['absent', 'on_leave', 'half_day', 'late'].includes(defaultStatus)
+            ? defaultStatus
+            : undefined
+        });
+        ops.push({
+          updateOne: {
+            filter: { hotelId: req.hotelId, userId: s.userId, date: attendanceDate },
+            update: {
+              $set: {
+                hotelId: req.hotelId,
+                userId: s.userId,
+                date: attendanceDate,
+                checkInTime: resolvedCheckIn,
+                checkOutTime: resolvedCheckOut,
+                workingHours: calcHours(resolvedCheckIn, resolvedCheckOut),
+                scheduledStartTime: evaluated.scheduledStartTime,
+                lateMinutes: evaluated.lateMinutes,
+                status: evaluated.status,
+                notes: ''
+              }
+            },
+            upsert: true
+          }
+        });
+      }
       if (ops.length > 0) await Attendance.bulkWrite(ops);
     }
 
@@ -584,8 +1153,21 @@ export const getAttendanceSummary = async (req, res, next) => {
     const end   = dayjs(targetMonth).endOf('month').toDate();
     const workingDays = dayjs(targetMonth).daysInMonth();
 
-    const allStaff = await StaffProfile.find({ hotelId: req.hotelId })
-      .populate('userId', 'name email role');
+    const [allStaff, taxConfig, staffSalaries] = await Promise.all([
+      StaffProfile.find({ hotelId: req.hotelId }).populate('userId', 'name email role'),
+      StaffTaxConfig.findOne({ hotelId: req.hotelId }).lean(),
+      StaffSalary.find({ hotelId: req.hotelId }).lean()
+    ]);
+    const salaryByStaffId = new Map();
+    for (const row of staffSalaries) {
+      salaryByStaffId.set(String(row.staffId), row);
+      if (row.userId) salaryByStaffId.set(String(row.userId), row);
+    }
+    const pfPercent = Number(taxConfig?.pfPercent) || 0;
+    const esiPercent = Number(taxConfig?.esiPercent) || 0;
+    const pfActive = taxConfig?.pfActive !== false;
+    const esiActive = taxConfig?.esiActive !== false;
+    const ptMode = taxConfig?.professionTax?.mode || 'FIXED';
 
     const summary = await Promise.all(
       allStaff.map(async (s) => {
@@ -606,15 +1188,63 @@ export const getAttendanceSummary = async (req, res, next) => {
         const halfDay  = records.filter((r) => r.status === 'half_day').length;
         const late     = records.filter((r) => r.status === 'late').length;
         const totalHours = records.reduce((sum, r) => sum + (r.workingHours || 0), 0);
-        const basic = Number(s.basicSalary || s.salary || 0);
-        const allowancesAmt = Number(s.allowances || 0);
-        const fixedDeductionAmt = Number(s.fixedDeductions || 0);
+
+        const pay = salaryByStaffId.get(String(s._id))
+          || salaryByStaffId.get(String(s.userId?._id || s.userId));
+        const wages = pay?.wages || 'M';
+        // Prefer payroll StaffSalary amounts; fall back to profile
+        const gross = Number(pay?.salary != null ? pay.salary : (s.salary || 0));
+        const basic = Number(pay?.basic != null ? pay.basic : (s.basicSalary || s.salary || 0));
+        const allowancesAmt = Number(pay?.allowances != null ? pay.allowances : (s.allowances || 0));
+        const profileFixedDeduction = Number(s.fixedDeductions || 0);
+        const customDeductions = Array.isArray(pay?.deductions) ? pay.deductions : [];
+        const customDeductionTotal = round2(
+          customDeductions.reduce((sum, item) => sum + (Number(item.amount) || 0), 0)
+        );
+        const fixedDeductionAmt = round2(profileFixedDeduction + customDeductionTotal);
 
         const effectiveDays = present + late + onLeave + halfDay * 0.5;
-        const earnedSalary  = workingDays > 0
-          ? Math.round((basic / workingDays) * effectiveDays * 100) / 100
-          : basic;
-        const deduction = Math.round((basic - earnedSalary + fixedDeductionAmt) * 100) / 100;
+        const oneDayGross = wages === 'D'
+          ? round2(gross)
+          : (workingDays > 0 ? round2(gross / workingDays) : 0);
+        const oneDayBasic = wages === 'D'
+          ? round2(basic)
+          : (workingDays > 0 ? round2(basic / workingDays) : 0);
+
+        // Gross already includes allowances — do not add allowances again.
+        // Earned = (gross / days) × effectiveDays − PF − ESI − PT − fixed
+        const attendanceEarnGross = wages === 'D'
+          ? round2(gross * effectiveDays)
+          : (workingDays > 0 ? round2((gross / workingDays) * effectiveDays) : 0);
+        const attendanceEarnBasic = wages === 'D'
+          ? round2(basic * effectiveDays)
+          : (workingDays > 0 ? round2((basic / workingDays) * effectiveDays) : 0);
+
+        // Unpaid gross for non-payable days (Gross − Total Deduction = Earned)
+        const attendanceDeduction = round2(Math.max(0, gross - attendanceEarnGross));
+        const allowanceDeduction = 0;
+
+        const pfEligible = pay?.pfEligible === 'Y' && pfActive;
+        const esiEligible = pay?.esiEligible === 'Y' && esiActive;
+        // PF/ESI on prorated basic (0 if no payable days)
+        const pfAmount = (pfEligible && attendanceEarnBasic > 0)
+          ? round2(attendanceEarnBasic * pfPercent / 100)
+          : 0;
+        const esiAmount = (esiEligible && attendanceEarnBasic > 0)
+          ? round2(attendanceEarnBasic * esiPercent / 100)
+          : 0;
+        // Profession tax (FIXED/SLAB) only when staff has payable days this month
+        const professionTaxAmount = effectiveDays > 0
+          ? round2(computeProfessionTax(taxConfig, gross))
+          : 0;
+
+        const statutoryDeduction = round2(pfAmount + esiAmount + professionTaxAmount);
+        const totalDeduction = round2(
+          attendanceDeduction + fixedDeductionAmt + statutoryDeduction
+        );
+        const earnedSalary = round2(
+          attendanceEarnGross - statutoryDeduction - fixedDeductionAmt
+        );
 
         // Check if salary already processed for this month
         const salaryRecord = await SalaryRecord.findOne({
@@ -632,8 +1262,13 @@ export const getAttendanceSummary = async (req, res, next) => {
           role:           s.userId.role,
           department:     s.department,
           designation:    s.designation,
+          wages,
+          grossSalary:    gross,
           baseSalary:     basic,
+          basicSalary:    basic,
           allowances:     allowancesAmt,
+          oneDaySalary:   oneDayGross,
+          oneDayBasic,
           workingDays,
           presentDays:    present,
           absentDays:     absent,
@@ -642,8 +1277,23 @@ export const getAttendanceSummary = async (req, res, next) => {
           leaveDays:      onLeave,
           totalHours:     Math.round(totalHours * 10) / 10,
           effectiveDays:  Math.round(effectiveDays * 10) / 10,
-          earnedSalary:   Math.round((earnedSalary + allowancesAmt) * 100) / 100,
-          deductionAmount: deduction,
+          attendanceDeduction,
+          allowanceDeduction,
+          fixedDeductionAmount: fixedDeductionAmt,
+          customDeductions,
+          pfEligible: pfEligible ? 'Y' : 'N',
+          pfPercent: pfEligible ? pfPercent : 0,
+          pfAmount,
+          esiEligible: esiEligible ? 'Y' : 'N',
+          esiPercent: esiEligible ? esiPercent : 0,
+          esiAmount,
+          professionTaxMode: ptMode,
+          professionTaxAmount,
+          statutoryDeduction,
+          packageAmount: round2(gross),
+          earnedBeforeStatutory: attendanceEarnGross,
+          earnedSalary,
+          deductionAmount: totalDeduction,
           salaryStatus:   salaryRecord?.status || 'not_processed',
           salaryRecordId: salaryRecord?._id || null
         };
@@ -655,6 +1305,16 @@ export const getAttendanceSummary = async (req, res, next) => {
       data: {
         month: targetMonth,
         workingDays,
+        taxConfig: taxConfig
+          ? {
+            basicPercent: taxConfig.basicPercent || 0,
+            pfPercent,
+            pfActive,
+            esiPercent,
+            esiActive,
+            professionTax: taxConfig.professionTax || null
+          }
+          : null,
         summary,
         totalPayroll: summary.reduce((acc, s) => acc + s.earnedSalary, 0)
       }
@@ -869,7 +1529,6 @@ export const processSalary = async (req, res, next) => {
 };
 
 export const checkIn = async (req, res, next) => {
-  let locationAudit;
   try {
     if (
       req.user.role === ROLES.GUEST
@@ -879,78 +1538,67 @@ export const checkIn = async (req, res, next) => {
       return res.status(403).json({ success: false, message: 'Only employees can mark attendance for their assigned hotel.' });
     }
 
-    const { latitude, longitude, accuracyMeters } = req.body;
-    const locationValidation = await validateAttendanceLocation({
-      hotelId: req.hotelId,
-      latitude,
-      longitude,
-      accuracyMeters
-    });
-    locationAudit = await AttendanceLocationAudit.create({
-      hotelId: req.hotelId,
-      userId: req.user._id,
-      action: 'check_in',
-      latitude: Number.isFinite(latitude) ? latitude : null,
-      longitude: Number.isFinite(longitude) ? longitude : null,
-      accuracyMeters: Number.isFinite(accuracyMeters) ? accuracyMeters : null,
-      distanceMeters: locationValidation.distanceMeters,
-      radiusMeters: locationValidation.radiusMeters,
-      maxAccuracyMeters: locationValidation.maxAccuracyMeters,
-      validationResult: locationValidation.valid ? 'valid' : 'invalid',
-      attendanceResult: locationValidation.valid ? 'pending' : 'rejected',
-      failureReason: locationValidation.failureReason
-    });
+    const punch = await resolvePunchClock(req.hotelId, new Date(), req.hotel);
+    const { timestamp, time, attendanceDate } = punch;
 
-    const reject = async (status, message) => {
-      if (locationAudit.attendanceResult !== 'rejected' || locationAudit.failureReason !== message) {
-        locationAudit.attendanceResult = 'rejected';
-        locationAudit.failureReason = message;
-        await locationAudit.save();
-      }
-      return res.status(status).json({
-        success: false,
-        message,
-        data: {
-          distanceMeters: locationValidation.distanceMeters,
-          radiusMeters: locationValidation.radiusMeters,
-          accuracyMeters: locationAudit.accuracyMeters,
-          maxAccuracyMeters: locationValidation.maxAccuracyMeters
-        }
-      });
-    };
-
-    if (!locationValidation.valid) {
-      const status = locationValidation.failureReason.includes('outside the permitted') ? 403 : 400;
-      return reject(status, locationValidation.failureReason);
+    const eligibility = await assertStaffEligibleForAttendance(req.hotelId, req.user._id, attendanceDate);
+    if (!eligibility.ok) {
+      return res.status(eligibility.status).json({ success: false, message: eligibility.message });
     }
 
-    const timestamp = new Date();
-    const attendanceDate = dayjs(timestamp).startOf('day').toDate();
-    const time = dayjs(timestamp).format('HH:mm');
-    const late = dayjs(`${dayjs().format('YYYY-MM-DD')} ${time}`).isAfter(dayjs(`${dayjs().format('YYYY-MM-DD')} 09:15`));
     const existing = await Attendance.findOne({ hotelId: req.hotelId, userId: req.user._id, date: attendanceDate });
     if (existing?.checkInTime) {
-      return reject(409, 'Already checked in today.');
+      return res.status(409).json({ success: false, message: 'Already checked in today.' });
     }
 
-    const record = await Attendance.create({
+    const checkOutTime = existing?.checkOutTime || '';
+    const evaluated = await evaluateAttendanceStatus({
       hotelId: req.hotelId,
       userId: req.user._id,
       date: attendanceDate,
-      checkInAt: timestamp,
       checkInTime: time,
-      status: late ? 'late' : 'present'
+      checkOutTime,
+      forcedStatus: undefined
     });
-    locationAudit.attendanceResult = 'recorded';
-    await locationAudit.save();
-    res.json({ success: true, message: `Checked in at ${record.checkInTime}.`, data: record });
+    const workingHours = (time && checkOutTime) ? calcHours(time, checkOutTime) : 0;
+
+    const record = existing
+      ? await Attendance.findOneAndUpdate(
+        { _id: existing._id },
+        {
+          $set: {
+            checkInAt: timestamp,
+            checkInTime: time,
+            workingHours,
+            scheduledStartTime: evaluated.scheduledStartTime,
+            lateMinutes: evaluated.lateMinutes,
+            status: evaluated.status
+          }
+        },
+        { new: true, runValidators: true }
+      )
+      : await Attendance.create({
+        hotelId: req.hotelId,
+        userId: req.user._id,
+        date: attendanceDate,
+        checkInAt: timestamp,
+        checkInTime: time,
+        workingHours,
+        scheduledStartTime: evaluated.scheduledStartTime,
+        lateMinutes: evaluated.lateMinutes,
+        status: evaluated.status
+      });
+
+    const lateLabel = formatLateDuration(record.lateMinutes);
+    res.json({
+      success: true,
+      message: lateLabel
+        ? `Checked in at ${record.checkInTime}. Late by ${lateLabel}.`
+        : `Checked in at ${record.checkInTime}.`,
+      data: record
+    });
   } catch (err) {
     if (err.code === 11000) {
-      if (locationAudit) {
-        locationAudit.attendanceResult = 'rejected';
-        locationAudit.failureReason = 'Already checked in today.';
-        await locationAudit.save();
-      }
       return res.status(409).json({ success: false, message: 'Already checked in today.' });
     }
     next(err);
@@ -958,7 +1606,6 @@ export const checkIn = async (req, res, next) => {
 };
 
 export const checkOut = async (req, res, next) => {
-  let locationAudit;
   try {
     if (
       req.user.role === ROLES.GUEST
@@ -968,90 +1615,64 @@ export const checkOut = async (req, res, next) => {
       return res.status(403).json({ success: false, message: 'Only employees can mark attendance for their assigned hotel.' });
     }
 
-    const { latitude, longitude, accuracyMeters } = req.body;
-    const locationValidation = await validateAttendanceLocation({
-      hotelId: req.hotelId,
-      latitude,
-      longitude,
-      accuracyMeters
-    });
-    locationAudit = await AttendanceLocationAudit.create({
-      hotelId: req.hotelId,
-      userId: req.user._id,
-      action: 'check_out',
-      latitude: Number.isFinite(latitude) ? latitude : null,
-      longitude: Number.isFinite(longitude) ? longitude : null,
-      accuracyMeters: Number.isFinite(accuracyMeters) ? accuracyMeters : null,
-      distanceMeters: locationValidation.distanceMeters,
-      radiusMeters: locationValidation.radiusMeters,
-      maxAccuracyMeters: locationValidation.maxAccuracyMeters,
-      validationResult: locationValidation.valid ? 'valid' : 'invalid',
-      attendanceResult: locationValidation.valid ? 'pending' : 'rejected',
-      failureReason: locationValidation.failureReason
-    });
+    const punch = await resolvePunchClock(req.hotelId, new Date(), req.hotel);
+    const { timestamp, time, attendanceDate } = punch;
 
-    const reject = async (status, message) => {
-      if (locationAudit.attendanceResult !== 'rejected' || locationAudit.failureReason !== message) {
-        locationAudit.attendanceResult = 'rejected';
-        locationAudit.failureReason = message;
-        await locationAudit.save();
-      }
-      return res.status(status).json({
-        success: false,
-        message,
-        data: {
-          distanceMeters: locationValidation.distanceMeters,
-          radiusMeters: locationValidation.radiusMeters,
-          accuracyMeters: locationAudit.accuracyMeters,
-          maxAccuracyMeters: locationValidation.maxAccuracyMeters
-        }
-      });
-    };
-
-    if (!locationValidation.valid) {
-      const status = locationValidation.failureReason.includes('outside the permitted') ? 403 : 400;
-      return reject(status, locationValidation.failureReason);
+    const eligibility = await assertStaffEligibleForAttendance(req.hotelId, req.user._id, attendanceDate);
+    if (!eligibility.ok) {
+      return res.status(eligibility.status).json({ success: false, message: eligibility.message });
     }
 
-    const timestamp = new Date();
-    const attendanceDate = dayjs(timestamp).startOf('day').toDate();
-    const time = dayjs(timestamp).format('HH:mm');
     const record = await Attendance.findOne({ hotelId: req.hotelId, userId: req.user._id, date: attendanceDate });
     if (!record?.checkInTime) {
-      return reject(400, 'Check in before checking out.');
+      return res.status(400).json({ success: false, message: 'Check in before checking out.' });
     }
     if (record.checkOutTime) {
-      return reject(409, 'Already checked out today.');
+      return res.status(409).json({ success: false, message: 'Already checked out today.' });
     }
 
-    const workingHours = record.checkInAt
-      ? Math.max(0, Math.round(((timestamp - record.checkInAt) / 3600000) * 100) / 100)
-      : calcHours(record.checkInTime, time);
+    // Prefer punch-clock HH:mm duration so Hours matches what admin sees
+    const workingHours = calcHours(record.checkInTime, time);
+    const evaluated = await evaluateAttendanceStatus({
+      hotelId: req.hotelId,
+      userId: req.user._id,
+      date: attendanceDate,
+      checkInTime: record.checkInTime,
+      checkOutTime: time,
+      forcedStatus: undefined
+    });
     const updates = {
       checkOutAt: timestamp,
       checkOutTime: time,
-      workingHours
+      workingHours,
+      status: evaluated.status,
+      lateMinutes: evaluated.lateMinutes,
+      scheduledStartTime: evaluated.scheduledStartTime
     };
-    if (workingHours > 0 && workingHours < 5 && record.status === 'present') {
-      updates.status = 'half_day';
-    }
     const updatedRecord = await Attendance.findOneAndUpdate(
       { _id: record._id, checkOutAt: null },
       { $set: updates },
       { new: true, runValidators: true }
     );
     if (!updatedRecord) {
-      return reject(409, 'Already checked out today.');
+      return res.status(409).json({ success: false, message: 'Already checked out today.' });
     }
-    locationAudit.attendanceResult = 'recorded';
-    await locationAudit.save();
-    res.json({ success: true, message: `Checked out at ${time}. ${updatedRecord.workingHours} hours recorded.`, data: updatedRecord });
+    const workedLabel = formatLateDuration(Math.round((updatedRecord.workingHours || 0) * 60)) || '0m';
+    const earlyNote = updatedRecord.status === 'half_day' ? ' Marked half day (checked out before shift end).' : '';
+    const lateNote = updatedRecord.lateMinutes >= 1
+      ? ` Late +${formatLateDuration(updatedRecord.lateMinutes)}.`
+      : '';
+    res.json({
+      success: true,
+      message: `Checked out at ${time}. Worked ${workedLabel}.${earlyNote}${lateNote}`,
+      data: updatedRecord
+    });
   } catch (err) {
-    if (locationAudit && err.name === 'VersionError') {
-      locationAudit.attendanceResult = 'rejected';
-      locationAudit.failureReason = 'Attendance changed while this request was being processed. Retry the request.';
-      await locationAudit.save();
-      return res.status(409).json({ success: false, message: locationAudit.failureReason });
+    if (err.name === 'VersionError') {
+      return res.status(409).json({
+        success: false,
+        message: 'Attendance changed while this request was being processed. Retry the request.'
+      });
     }
     next(err);
   }

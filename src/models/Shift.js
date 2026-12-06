@@ -17,9 +17,24 @@ const shiftSchema = new mongoose.Schema({
     required: true,
     index: true
   },
+  // Legacy one-off calendar date (kept for older records)
   shiftDate: {
     type: Date,
-    required: true,
+    index: true
+  },
+  // Specific weekday roster: 0=Sun … 6=Sat (dayjs().day())
+  weekdays: {
+    type: [{
+      type: Number,
+      min: 0,
+      max: 6
+    }],
+    default: undefined
+  },
+  // true = same hours every day of the week
+  isGeneral: {
+    type: Boolean,
+    default: false,
     index: true
   },
   shiftType: {
@@ -48,5 +63,13 @@ const shiftSchema = new mongoose.Schema({
   timestamps: true
 });
 
-export const Shift = mongoose.models.Shift || mongoose.model('Shift', shiftSchema);
+shiftSchema.pre('validate', function validateShiftScope(next) {
+  if (this.isGeneral) return next();
+  const hasWeekdays = Array.isArray(this.weekdays) && this.weekdays.length > 0;
+  if (!hasWeekdays && !this.shiftDate) {
+    this.invalidate('weekdays', 'Select at least one weekday for a specific shift.');
+  }
+  next();
+});
 
+export const Shift = mongoose.models.Shift || mongoose.model('Shift', shiftSchema);

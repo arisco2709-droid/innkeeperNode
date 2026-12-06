@@ -11,133 +11,221 @@ export const getDashboardSummary = async (req, res, next) => {
     const todayEnd = dayjs().endOf('day').toDate();
     const monthStart = dayjs().startOf('month').toDate();
     const monthEnd = dayjs().endOf('month').toDate();
+    const trendStart = dayjs().subtract(6, 'day').startOf('day').toDate();
+    const serverTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+    const activeReservationStatuses = [
+      RESERVATION_STATUS.APPROVED,
+      RESERVATION_STATUS.CONFIRMED,
+      RESERVATION_STATUS.CHECKED_IN
+    ];
 
-    // 1. Room Counts
-    const totalRooms = await Room.countDocuments({ hotelId, isActive: true });
-    const availableRooms = await Room.countDocuments({
-      hotelId,
-      isActive: true,
-      roomStatus: ROOM_STATUS.AVAILABLE,
-      housekeepingStatus: HOUSEKEEPING_STATUS.CLEAN,
-      maintenanceStatus: { $ne: 'out_of_order' }
-    });
-    const occupiedRooms = await Room.countDocuments({ hotelId, roomStatus: ROOM_STATUS.OCCUPIED });
-    const reservedRooms = await Room.countDocuments({ hotelId, roomStatus: ROOM_STATUS.RESERVED });
-    const dirtyRooms = await Room.countDocuments({
-      hotelId,
-      housekeepingStatus: { $in: [HOUSEKEEPING_STATUS.DIRTY, HOUSEKEEPING_STATUS.CLEANING_IN_PROGRESS] }
-    });
-
-    const occupancyRate = totalRooms > 0 ? Math.round((occupiedRooms / totalRooms) * 100) : 0;
-
-    // 2. Today's Arrivals and Departures
-    const todayArrivals = await Reservation.countDocuments({
-      hotelId,
-      status: { $in: [RESERVATION_STATUS.APPROVED, RESERVATION_STATUS.CONFIRMED, RESERVATION_STATUS.CHECKED_IN] },
-      checkInDate: { $gte: todayStart, $lte: todayEnd }
-    });
-
-    const todayDepartures = await Reservation.countDocuments({
-      hotelId,
-      status: { $in: [RESERVATION_STATUS.CHECKED_IN, RESERVATION_STATUS.CHECKED_OUT] },
-      checkOutDate: { $gte: todayStart, $lte: todayEnd }
-    });
-
-    // 3. Revenue
-    const todayRevenueAgg = await Payment.aggregate([
-      {
-        $match: {
-          hotelId,
-          status: 'captured',
-          paymentDate: { $gte: todayStart, $lte: todayEnd }
+    const [
+      roomStatsRows,
+      reservationStatsRows,
+      revenueRows,
+      pendingBalanceAgg,
+      recentBookings,
+      recentTransactions,
+      housekeepingAlerts,
+      maintenanceAlerts,
+      revenueTrendRows,
+      bookingTrendRows
+    ] = await Promise.all([
+      Room.aggregate([
+        { $match: { hotelId } },
+        {
+          $group: {
+            _id: null,
+            totalRooms: {
+              $sum: { $cond: [{ $eq: ['$isActive', true] }, 1, 0] }
+            },
+            availableRooms: {
+              $sum: {
+                $cond: [{
+                  $and: [
+                    { $eq: ['$isActive', true] },
+                    { $eq: ['$roomStatus', ROOM_STATUS.AVAILABLE] },
+                    { $eq: ['$housekeepingStatus', HOUSEKEEPING_STATUS.CLEAN] },
+                    { $ne: ['$maintenanceStatus', 'out_of_order'] }
+                  ]
+                }, 1, 0]
+              }
+            },
+            occupiedRooms: {
+              $sum: { $cond: [{ $eq: ['$roomStatus', ROOM_STATUS.OCCUPIED] }, 1, 0] }
+            },
+            reservedRooms: {
+              $sum: { $cond: [{ $eq: ['$roomStatus', ROOM_STATUS.RESERVED] }, 1, 0] }
+            },
+            dirtyRooms: {
+              $sum: {
+                $cond: [{
+                  $in: [
+                    '$housekeepingStatus',
+                    [HOUSEKEEPING_STATUS.DIRTY, HOUSEKEEPING_STATUS.CLEANING_IN_PROGRESS]
+                  ]
+                }, 1, 0]
+              }
+            }
+          }
         }
-      },
-      { $group: { _id: null, total: { $sum: '$amount' } } }
-    ]);
-    const todayRevenue = todayRevenueAgg[0]?.total || 0;
-
-    const monthRevenueAgg = await Payment.aggregate([
-      {
-        $match: {
-          hotelId,
-          status: 'captured',
-          paymentDate: { $gte: monthStart, $lte: monthEnd }
+      ]),
+      Reservation.aggregate([
+        { $match: { hotelId } },
+        {
+          $group: {
+            _id: null,
+            todayArrivals: {
+              $sum: {
+                $cond: [{
+                  $and: [
+                    { $in: ['$status', activeReservationStatuses] },
+                    { $gte: ['$checkInDate', todayStart] },
+                    { $lte: ['$checkInDate', todayEnd] }
+                  ]
+                }, 1, 0]
+              }
+            },
+            todayDepartures: {
+              $sum: {
+                $cond: [{
+                  $and: [
+                    { $in: ['$status', [RESERVATION_STATUS.CHECKED_IN, RESERVATION_STATUS.CHECKED_OUT]] },
+                    { $gte: ['$checkOutDate', todayStart] },
+                    { $lte: ['$checkOutDate', todayEnd] }
+                  ]
+                }, 1, 0]
+              }
+            },
+            activeReservations: {
+              $sum: {
+                $cond: [{ $in: ['$status', activeReservationStatuses] }, 1, 0]
+              }
+            }
+          }
         }
-      },
-      { $group: { _id: null, total: { $sum: '$amount' } } }
-    ]);
-    const monthlyRevenue = monthRevenueAgg[0]?.total || 0;
-
-    // 4. Pending payments balance
-    const pendingBalanceAgg = await Invoice.aggregate([
-      {
-        $match: {
-          hotelId,
-          status: { $in: ['issued', 'partially_paid'] }
-        }
-      },
-      { $group: { _id: null, total: { $sum: '$balanceAmount' } } }
-    ]);
-    const pendingPayments = pendingBalanceAgg[0]?.total || 0;
-
-    // 5. Active Reservations
-    const activeReservations = await Reservation.countDocuments({
-      hotelId,
-      status: { $in: [RESERVATION_STATUS.APPROVED, RESERVATION_STATUS.CONFIRMED, RESERVATION_STATUS.CHECKED_IN] }
-    });
-
-    // 6. Recent lists
-    const recentBookings = await Reservation.find({ hotelId })
-      .populate('guestId', 'name email phone')
-      .sort({ createdAt: -1 })
-      .limit(5);
-
-    const recentTransactions = await Payment.find({ hotelId })
-      .populate('invoiceId', 'invoiceNumber')
-      .sort({ paymentDate: -1 })
-      .limit(5);
-
-    const housekeepingAlerts = await HousekeepingTask.find({
-      hotelId,
-      status: { $in: [HOUSEKEEPING_STATUS.DIRTY, HOUSEKEEPING_STATUS.CLEANING_IN_PROGRESS] }
-    })
-      .populate('roomId', 'roomNumber floor')
-      .limit(5);
-
-    const maintenanceAlerts = await MaintenanceTicket.find({
-      hotelId,
-      status: { $in: ['open', 'in_progress'] }
-    })
-      .sort({ priority: -1 })
-      .limit(5);
-
-    // 7. Last 7 Days Revenue Trend
-    const last7Days = [];
-    for (let i = 6; i >= 0; i--) {
-      const d = dayjs().subtract(i, 'day');
-      const start = d.startOf('day').toDate();
-      const end = d.endOf('day').toDate();
-
-      const dayPayments = await Payment.aggregate([
+      ]),
+      Payment.aggregate([
         {
           $match: {
             hotelId,
             status: 'captured',
-            paymentDate: { $gte: start, $lte: end }
+            paymentDate: { $gte: monthStart, $lte: monthEnd }
           }
         },
-        { $group: { _id: null, total: { $sum: '$amount' } } }
-      ]);
-
-      const dayBookings = await Reservation.countDocuments({
+        {
+          $group: {
+            _id: null,
+            monthlyRevenue: { $sum: '$amount' },
+            todayRevenue: {
+              $sum: {
+                $cond: [{
+                  $and: [
+                    { $gte: ['$paymentDate', todayStart] },
+                    { $lte: ['$paymentDate', todayEnd] }
+                  ]
+                }, '$amount', 0]
+              }
+            }
+          }
+        }
+      ]),
+      Invoice.aggregate([
+        {
+          $match: {
+            hotelId,
+            status: { $in: ['issued', 'partially_paid'] }
+          }
+        },
+        { $group: { _id: null, total: { $sum: '$balanceAmount' } } }
+      ]),
+      Reservation.find({ hotelId })
+        .select('bookingReference guestName checkInDate status totalAmount createdAt')
+        .sort({ createdAt: -1 })
+        .limit(5)
+        .lean(),
+      Payment.find({ hotelId })
+        .select('amount method paymentDate status invoiceId')
+        .populate('invoiceId', 'invoiceNumber')
+        .sort({ paymentDate: -1 })
+        .limit(5)
+        .lean(),
+      HousekeepingTask.find({
         hotelId,
-        createdAt: { $gte: start, $lte: end }
-      });
+        status: { $in: [HOUSEKEEPING_STATUS.DIRTY, HOUSEKEEPING_STATUS.CLEANING_IN_PROGRESS] }
+      })
+        .select('status roomId')
+        .populate('roomId', 'roomNumber floor')
+        .limit(5)
+        .lean(),
+      MaintenanceTicket.find({
+        hotelId,
+        status: { $in: ['open', 'in_progress'] }
+      })
+        .select('ticketNumber issueDescription priority status')
+        .sort({ priority: -1 })
+        .limit(5)
+        .lean(),
+      Payment.aggregate([
+        {
+          $match: {
+            hotelId,
+            status: 'captured',
+            paymentDate: { $gte: trendStart, $lte: todayEnd }
+          }
+        },
+        {
+          $group: {
+            _id: {
+              $dateToString: {
+                format: '%Y-%m-%d',
+                date: '$paymentDate',
+                timezone: serverTimezone
+              }
+            },
+            total: { $sum: '$amount' }
+          }
+        }
+      ]),
+      Reservation.aggregate([
+        {
+          $match: {
+            hotelId,
+            createdAt: { $gte: trendStart, $lte: todayEnd }
+          }
+        },
+        {
+          $group: {
+            _id: {
+              $dateToString: {
+                format: '%Y-%m-%d',
+                date: '$createdAt',
+                timezone: serverTimezone
+              }
+            },
+            count: { $sum: 1 }
+          }
+        }
+      ])
+    ]);
 
-      last7Days.push({
-        date: d.format('MMM DD'),
-        revenue: dayPayments[0]?.total || 0,
-        bookings: dayBookings
+    const roomStats = roomStatsRows[0] || {};
+    const reservationStats = reservationStatsRows[0] || {};
+    const revenueStats = revenueRows[0] || {};
+    const totalRooms = roomStats.totalRooms || 0;
+    const occupiedRooms = roomStats.occupiedRooms || 0;
+    const occupancyRate = totalRooms > 0 ? Math.round((occupiedRooms / totalRooms) * 100) : 0;
+
+    const revenueByDay = new Map(revenueTrendRows.map((row) => [row._id, row.total || 0]));
+    const bookingsByDay = new Map(bookingTrendRows.map((row) => [row._id, row.count || 0]));
+    const revenueTrend = [];
+    for (let i = 6; i >= 0; i -= 1) {
+      const day = dayjs().subtract(i, 'day');
+      const key = day.format('YYYY-MM-DD');
+      revenueTrend.push({
+        date: day.format('MMM DD'),
+        revenue: revenueByDay.get(key) || 0,
+        bookings: bookingsByDay.get(key) || 0
       });
     }
 
@@ -145,22 +233,22 @@ export const getDashboardSummary = async (req, res, next) => {
       success: true,
       data: {
         totalRooms,
-        availableRooms,
+        availableRooms: roomStats.availableRooms || 0,
         occupiedRooms,
-        reservedRooms,
-        dirtyRooms,
+        reservedRooms: roomStats.reservedRooms || 0,
+        dirtyRooms: roomStats.dirtyRooms || 0,
         occupancyRate,
-        todayArrivals,
-        todayDepartures,
-        todayRevenue,
-        monthlyRevenue,
-        pendingPayments,
-        activeReservations,
+        todayArrivals: reservationStats.todayArrivals || 0,
+        todayDepartures: reservationStats.todayDepartures || 0,
+        todayRevenue: revenueStats.todayRevenue || 0,
+        monthlyRevenue: revenueStats.monthlyRevenue || 0,
+        pendingPayments: pendingBalanceAgg[0]?.total || 0,
+        activeReservations: reservationStats.activeReservations || 0,
         recentBookings,
         recentTransactions,
         housekeepingAlerts,
         maintenanceAlerts,
-        revenueTrend: last7Days
+        revenueTrend
       }
     });
   } catch (err) {

@@ -55,6 +55,16 @@ const userSchema = new mongoose.Schema({
     type: Boolean,
     default: false
   },
+  mustSetPassword: {
+    type: Boolean,
+    default: false
+  },
+  inviteOtpHash: {
+    type: String,
+    select: false
+  },
+  inviteOtpExpires: Date,
+  inviteSentAt: Date,
   verificationToken: String,
   resetPasswordToken: String,
   resetPasswordExpires: Date,

@@ -7,7 +7,8 @@ import {
   getCurrentUser,
   updateProfile,
   forgotPassword,
-  resetPassword
+  resetPassword,
+  verifyInviteOtp
 } from '../controllers/authController.js';
 import { authenticate } from '../middlewares/auth.js';
 import { authLimiter } from '../middlewares/rateLimiter.js';
@@ -23,5 +24,6 @@ router.get('/me', authenticate, getCurrentUser);
 router.put('/profile', authenticate, validatePhoneFields({ path: 'phone' }), updateProfile);
 router.post('/forgot-password', authLimiter, forgotPassword);
 router.post('/reset-password', authLimiter, resetPassword);
+router.post('/verify-invite-otp', authLimiter, verifyInviteOtp);
 
 export default router;

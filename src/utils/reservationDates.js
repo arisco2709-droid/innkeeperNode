@@ -17,6 +17,18 @@ export const getHotelLocalDate = (timeZone = 'UTC', now = new Date()) => {
   return `${dateParts.year}-${dateParts.month}-${dateParts.day}`;
 };
 
+/** Hotel-local `HH:mm` for attendance punches (24h). */
+export const getHotelLocalTime = (timeZone = 'UTC', now = new Date()) => {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: timeZone || 'UTC',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23'
+  }).formatToParts(now);
+  const values = Object.fromEntries(parts.map(({ type, value }) => [type, value]));
+  return `${values.hour}:${values.minute}`;
+};
+
 export const dateOnlyFromStoredDate = (date) => {
   if (!(date instanceof Date) || !Number.isFinite(date.getTime())) return '';
   return date.toISOString().slice(0, 10);

@@ -102,7 +102,7 @@ export const seedDatabase = async () => {
     taxNumber: 'US-TAX-893201',
     fbTaxPercent: 5,
     currency: 'USD',
-    timezone: 'America/New_York',
+    timezone: 'Asia/Kolkata',
     checkInTime: '12:00',
     checkOutTime: '11:00',
     cancellationPolicy: 'Full refund 48 hours prior to check-in. One night charged thereafter.',
@@ -241,6 +241,55 @@ export const seedDatabase = async () => {
       department: 'maintenance',
       designation: 'Senior Facility Technician',
       salary: 4100
+    }
+  ]);
+
+  // Default general shifts so seeded staff can punch attendance
+  await Shift.create([
+    {
+      hotelId: grandRegal._id,
+      userId: hotelAdmin._id,
+      startTime: '09:00',
+      endTime: '18:00',
+      isGeneral: true,
+      weekdays: [],
+      status: 'scheduled'
+    },
+    {
+      hotelId: grandRegal._id,
+      userId: receptionist._id,
+      startTime: '09:00',
+      endTime: '18:00',
+      isGeneral: true,
+      weekdays: [],
+      status: 'scheduled'
+    },
+    {
+      hotelId: grandRegal._id,
+      userId: restaurantStaff._id,
+      startTime: '10:00',
+      endTime: '22:00',
+      isGeneral: true,
+      weekdays: [],
+      status: 'scheduled'
+    },
+    {
+      hotelId: grandRegal._id,
+      userId: housekeepingStaff._id,
+      startTime: '08:00',
+      endTime: '16:00',
+      isGeneral: true,
+      weekdays: [],
+      status: 'scheduled'
+    },
+    {
+      hotelId: grandRegal._id,
+      userId: maintenanceStaff._id,
+      startTime: '08:00',
+      endTime: '17:00',
+      isGeneral: true,
+      weekdays: [],
+      status: 'scheduled'
     }
   ]);
 

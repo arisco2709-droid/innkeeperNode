@@ -8,6 +8,7 @@ import { sendEmail } from '../services/emailService.js';
 import { notifyPlatformAdmins } from '../services/notificationService.js';
 import { logAudit } from '../services/auditService.js';
 import { getEffectivePermissions, getPermissionOverrides } from '../services/permissions.js';
+import { verifyStaffInviteOtp } from '../services/staffInviteService.js';
 
 export const register = async (req, res, next) => {
   try {
@@ -175,6 +176,14 @@ export const login = async (req, res, next) => {
     const user = await User.findOne({ email: String(email).trim().toLowerCase() }).select('+password');
     if (!user) {
       return res.status(401).json({ success: false, message: 'Invalid email or password.' });
+    }
+
+    if (user.mustSetPassword) {
+      return res.status(403).json({
+        success: false,
+        message: 'Complete your invitation first. Use the OTP emailed to you, then set a new password.',
+        code: 'MUST_SET_PASSWORD'
+      });
     }
 
     const isMatch = await user.comparePassword(String(password));
@@ -477,6 +486,9 @@ export const resetPassword = async (req, res, next) => {
     if (!token || !newPassword) {
       return res.status(400).json({ success: false, message: 'Token and new password are required.' });
     }
+    if (String(newPassword).length < 6) {
+      return res.status(400).json({ success: false, message: 'Password must be at least 6 characters.' });
+    }
 
     const hashedToken = crypto.createHash('sha256').update(token).digest('hex');
     const user = await User.findOne({
@@ -491,10 +503,45 @@ export const resetPassword = async (req, res, next) => {
     user.password = newPassword;
     user.resetPasswordToken = undefined;
     user.resetPasswordExpires = undefined;
+    user.mustSetPassword = false;
+    user.isActive = true;
+    user.inviteOtpHash = undefined;
+    user.inviteOtpExpires = undefined;
     user.refreshTokens = []; // Revoke previous sessions
     await user.save();
 
-    res.json({ success: true, message: 'Password reset successfully. You may now login.' });
+    res.json({
+      success: true,
+      message: user.mustSetPassword === false
+        ? 'Password set successfully. You may now login with your new password.'
+        : 'Password reset successfully. You may now login.'
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
+export const verifyInviteOtp = async (req, res, next) => {
+  try {
+    const { email, otp } = req.body;
+    if (!email || !otp) {
+      return res.status(400).json({ success: false, message: 'Email and OTP are required.' });
+    }
+
+    const result = await verifyStaffInviteOtp(email, otp);
+    if (!result.ok) {
+      return res.status(400).json({ success: false, message: result.message });
+    }
+
+    res.json({
+      success: true,
+      message: 'OTP verified. Set your new password to finish activation.',
+      data: {
+        setPasswordToken: result.setPasswordToken,
+        email: result.user.email,
+        name: result.user.name
+      }
+    });
   } catch (err) {
     next(err);
   }

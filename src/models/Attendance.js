@@ -38,6 +38,14 @@ const attendanceSchema = new mongoose.Schema({
     type: Number,
     default: 0
   },
+  scheduledStartTime: {
+    type: String,
+    default: ''
+  },
+  lateMinutes: {
+    type: Number,
+    default: 0
+  },
   status: {
     type: String,
     enum: ['present', 'absent', 'late', 'half_day', 'on_leave'],
