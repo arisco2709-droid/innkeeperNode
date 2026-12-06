@@ -111,8 +111,46 @@ export const getStaffAssignees = async (req, res, next) => {
   }
 };
 
+const STAFF_DEPARTMENTS = [
+  { name: 'Front Desk', code: 'front_desk' },
+  { name: 'Housekeeping', code: 'housekeeping' },
+  { name: 'Restaurant', code: 'restaurant' },
+  { name: 'Maintenance', code: 'maintenance' },
+  { name: 'Management', code: 'management' },
+  { name: 'Accounts', code: 'accounts' },
+  { name: 'Security', code: 'security' }
+];
+
+export const getStaffDepartments = async (req, res, next) => {
+  try {
+    res.json({ success: true, data: STAFF_DEPARTMENTS });
+  } catch (err) {
+    next(err);
+  }
+};
+
+export const getStaffDesignations = async (req, res, next) => {
+  try {
+    const designations = await StaffProfile.distinct('designation', {
+      hotelId: req.hotelId,
+      designation: { $nin: [null, ''] }
+    });
+    const data = designations
+      .map((name) => String(name || '').trim())
+      .filter(Boolean)
+      .sort((left, right) => left.localeCompare(right))
+      .map((name) => ({ name }));
+    res.json({ success: true, data });
+  } catch (err) {
+    next(err);
+  }
+};
+
 export const getStaffById = async (req, res, next) => {
   try {
+    if (!/^[a-f\d]{24}$/i.test(String(req.params.id || ''))) {
+      return res.status(400).json({ success: false, message: 'Choose a valid staff profile.' });
+    }
     const profile = await StaffProfile.findOne({ _id: req.params.id, hotelId: req.hotelId })
       .populate('userId', 'name email role phone isActive');
     if (!profile) return res.status(404).json({ success: false, message: 'Staff profile not found.' });

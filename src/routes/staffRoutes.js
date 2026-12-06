@@ -3,6 +3,8 @@ import {
   getStaff,
   getStaffAssignees,
   getStaffById,
+  getStaffDepartments,
+  getStaffDesignations,
   createStaff,
   updateStaff,
   getShifts,
@@ -35,6 +37,8 @@ router.use(requireTenant);
 // ── Staff directory ───────────────────────────────────────────────────────────
 router.get('/assignees', getStaffAssignees);
 router.get('/permissions', authorizeRoles(ROLES.HOTEL_ADMIN), getPermissionSettings);
+router.get('/departments', getStaffDepartments);
+router.get('/designations', getStaffDesignations);
 router.put('/:id/permissions', authorizeRoles(ROLES.HOTEL_ADMIN), updateUserPermissions);
 router.get('/',      getStaff);
 router.post('/',     authorizeRoles(ROLES.HOTEL_ADMIN), validatePhoneFields({ path: 'phone' }), createStaff);
