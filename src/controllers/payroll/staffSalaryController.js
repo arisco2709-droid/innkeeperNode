@@ -21,7 +21,7 @@ export const getStaffSalaryData = async (req, res, next) => {
 
     const rows = await StaffSalary.find(filter)
       .populate('staffId')
-      .populate('userId', 'name email phone')
+      .populate('userId', 'name email phone isActive mustSetPassword')
       .populate('weekOff')
       .sort({ updatedAt: -1 });
 
@@ -35,6 +35,7 @@ export const getStaffSalaryData = async (req, res, next) => {
     const data = rows.map((row) => {
       const item = row.toObject();
       item.shiftConfigured = shiftUserIds.has(String(row.userId?._id || row.userId));
+      item.invitePending = Boolean(row.userId?.mustSetPassword);
       return item;
     });
 

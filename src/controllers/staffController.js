@@ -242,15 +242,23 @@ const assertStaffEligibleForAttendance = async (hotelId, userId, date = new Date
       message: 'Staff must be active before attendance can be marked. Activate the profile after assigning a shift.'
     };
   }
-  const shift = await resolveStaffShift(hotelId, userId, date);
-  if (!shift) {
-    return {
-      ok: false,
-      status: 400,
-      message: 'Assign a shift first. Attendance is available only after a shift is configured.'
-    };
-  }
-  return { ok: true, profile, shift };
+    const user = await User.findById(userId).select('isActive mustSetPassword');
+    if (!user || user.mustSetPassword || user.isActive === false) {
+      return {
+        ok: false,
+        status: 400,
+        message: 'Staff can be marked only after they accept the invitation and set a password.'
+      };
+    }
+    const shift = await resolveStaffShift(hotelId, userId, date);
+    if (!shift) {
+      return {
+        ok: false,
+        status: 400,
+        message: 'Assign a shift first. Attendance is available only after a shift is configured.'
+      };
+    }
+    return { ok: true, profile, shift };
 };
 
 const getLeaveAdjustedAttendanceCounts = async (hotelId, userId, records, start, end) => {
@@ -295,7 +303,7 @@ export const getStaff = async (req, res, next) => {
     if (status && status !== 'all') filter.status = status;
 
     let staff = await StaffProfile.find(filter)
-      .populate('userId', 'name email role phone isActive mustSetPassword')
+      .populate('userId', 'name email role phone isActive mustSetPassword inviteSentAt')
       .sort({ createdAt: -1 });
 
     if (search) {
@@ -317,7 +325,18 @@ export const getStaff = async (req, res, next) => {
 
     const data = staff.map((profile) => {
       const row = profile.toObject();
-      row.shiftConfigured = shiftUserIds.has(String(profile.userId?._id || profile.userId));
+      const user = profile.userId;
+      const shiftConfigured = shiftUserIds.has(String(user?._id || profile.userId));
+      const invitePending = Boolean(user?.mustSetPassword);
+      const loginActive = user?.isActive === true;
+      let onboardingStatus = profile.status || 'active';
+      if (!shiftConfigured) onboardingStatus = 'shift_not_configured';
+      else if (invitePending) onboardingStatus = 'invite_pending';
+      else if (!loginActive) onboardingStatus = 'inactive';
+
+      row.shiftConfigured = shiftConfigured;
+      row.invitePending = invitePending;
+      row.onboardingStatus = onboardingStatus;
       return row;
     });
 
@@ -1136,6 +1155,13 @@ export const bulkMarkAttendance = async (req, res, next) => {
     } else {
       // Mark ALL active staff as defaultStatus for the given date
       const allStaff = await StaffProfile.find({ hotelId: req.hotelId, status: 'active' });
+      const inviteReadyUserIds = new Set(
+        (await User.find({
+          _id: { $in: allStaff.map((staff) => staff.userId) },
+          isActive: true,
+          mustSetPassword: { $ne: true }
+        }).select('_id')).map((user) => String(user._id))
+      );
       const approvedLeave = await getLeaveAttendanceForDate(
         req.hotelId,
         allStaff.map((staff) => staff.userId),
@@ -1143,6 +1169,7 @@ export const bulkMarkAttendance = async (req, res, next) => {
       );
       const ops = [];
       for (const s of allStaff) {
+        if (!inviteReadyUserIds.has(String(s.userId))) continue;
         const leaveType = approvedLeave.get(String(s.userId));
         if (leaveType) continue;
         const shift = await resolveStaffShift(req.hotelId, s.userId, attendanceDate);
