@@ -740,13 +740,71 @@ export const resendStaffInvite = async (req, res, next) => {
 
 export const updateShift = async (req, res, next) => {
   try {
-    const shift = await Shift.findOneAndUpdate(
-      { _id: req.params.id, hotelId: req.hotelId },
-      req.body,
-      { new: true }
-    );
+    const shift = await Shift.findOne({ _id: req.params.id, hotelId: req.hotelId });
     if (!shift) return res.status(404).json({ success: false, message: 'Shift not found.' });
-    res.json({ success: true, data: shift });
+
+    const isGeneral = req.body.isGeneral !== undefined ? Boolean(req.body.isGeneral) : Boolean(shift.isGeneral);
+    const startTime = req.body.startTime || shift.startTime;
+    const endTime = req.body.endTime || shift.endTime;
+    if (!startTime || !endTime) {
+      return res.status(400).json({ success: false, message: 'Start and end time are required.' });
+    }
+
+    const weekdays = [...new Set(
+      (Array.isArray(req.body.weekdays) ? req.body.weekdays : (shift.weekdays || []))
+        .map((day) => Number(day))
+        .filter((day) => Number.isInteger(day) && day >= 0 && day <= 6)
+    )].sort((a, b) => a - b);
+
+    if (!isGeneral && weekdays.length < 1 && !shift.shiftDate && !req.body.shiftDate) {
+      return res.status(400).json({
+        success: false,
+        message: 'Select at least one weekday for a specific shift.'
+      });
+    }
+
+    shift.isGeneral = isGeneral;
+    shift.startTime = startTime;
+    shift.endTime = endTime;
+    if (req.body.notes !== undefined) shift.notes = req.body.notes;
+    if (req.body.shiftType) shift.shiftType = req.body.shiftType;
+    if (['scheduled', 'completed', 'absent', 'cancelled'].includes(req.body.status)) {
+      shift.status = req.body.status;
+    }
+    if (req.body.shiftDate) {
+      shift.shiftDate = dayjs(req.body.shiftDate).startOf('day').toDate();
+    }
+
+    if (isGeneral) {
+      shift.weekdays = [0, 1, 2, 3, 4, 5, 6];
+      await Shift.updateMany(
+        {
+          hotelId: req.hotelId,
+          userId: shift.userId,
+          isGeneral: true,
+          status: { $ne: 'cancelled' },
+          _id: { $ne: shift._id }
+        },
+        { $set: { status: 'cancelled' } }
+      );
+    } else if (weekdays.length) {
+      shift.weekdays = weekdays;
+      await Shift.updateMany(
+        {
+          hotelId: req.hotelId,
+          userId: shift.userId,
+          isGeneral: { $ne: true },
+          status: { $ne: 'cancelled' },
+          _id: { $ne: shift._id },
+          weekdays: { $in: weekdays }
+        },
+        { $set: { status: 'cancelled' } }
+      );
+    }
+
+    await shift.save();
+    const updated = await Shift.findById(shift._id).populate('userId', 'name role');
+    res.json({ success: true, data: updated });
   } catch (err) {
     next(err);
   }
